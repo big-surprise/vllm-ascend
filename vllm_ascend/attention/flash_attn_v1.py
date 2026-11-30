@@ -84,16 +84,10 @@ def _copy_flash_lengths(
     but its KV length buffer has only max_num_reqs entries. That last request
     reads the harmless block-zero row and still needs a valid KV length.
     """
-    # Write into the stable graph buffers directly instead of copying the
-    # temporary cummax/clamp results with separate SDMA tasks.
-    torch.cummax(
-        query_starts[: num_reqs + 1].clamp(min=0, max=num_tokens),
-        dim=0,
-        out=(cu_seqlens_q, torch.empty_like(cu_seqlens_q, dtype=torch.int64)),
-    )
+    cu_seqlens_q.copy_(query_starts[: num_reqs + 1].clamp(min=0, max=num_tokens).cummax(dim=0).values)
     seqused_kv.fill_(1)
     available = min(num_reqs, kv_lengths.numel())
-    torch.clamp(kv_lengths[:available], min=1, out=seqused_kv[:available])
+    seqused_kv[:available].copy_(kv_lengths[:available].clamp(min=1))
     # A dummy query can span several padded rows. Give it at least as many
     # readable KV positions as query rows so causal alignment remains valid.
     torch.maximum(seqused_kv, cu_seqlens_q[1:] - cu_seqlens_q[:-1], out=seqused_kv)
