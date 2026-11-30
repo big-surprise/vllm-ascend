@@ -1342,8 +1342,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output_padded)
         else:
             attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output)
-        if attn_output is not output:
-            output[:num_tokens] = attn_output[:num_tokens]
+        output[:num_tokens] = attn_output[:num_tokens]
         return output
 
 
