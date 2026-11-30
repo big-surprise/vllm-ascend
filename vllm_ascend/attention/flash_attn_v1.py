@@ -544,5 +544,13 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
-        output[:num_tokens] = attn_output
+        if num_tokens == output.shape[0]:
+            # flash_attn allocates its own output and has no out= variant.
+            # Rebind the preallocated attention output to that storage so
+            # graph replay reads it directly, without a device copy.
+            output.set_(attn_output)
+        else:
+            # Preserve the untouched padding rows when the output buffer is
+            # larger than the flash_attn query.
+            output[:num_tokens] = attn_output
         return output
