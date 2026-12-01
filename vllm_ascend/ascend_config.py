@@ -196,6 +196,8 @@ class AscendFusionConfig:
             split, Q/K RMSNorm, MRoPE and paged KV cache writes with the
             Flash Attention backend, including batched and padded decode.
             Prefill uses the existing split and cache writer. Disabled by default.
+        fusion_ops_sigmoid_mul: Fuse FullAttn output Sigmoid and Mul for
+            supported small batches. Disabled by default.
         overlap_gdn_qkvz_ba: Overlap the Vector BA projection with the QKVZ
             projection for Qwen3.5 BF16 single-token decode on Ascend950.
     """
@@ -205,6 +207,7 @@ class AscendFusionConfig:
     fusion_ops_mega_gdn_decode: bool = False
     overlap_gdn_qkvz_ba: bool = False
     fusion_ops_split_qkv_cache: bool = False
+    fusion_ops_sigmoid_mul: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
