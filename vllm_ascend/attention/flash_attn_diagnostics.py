@@ -32,6 +32,14 @@ Two collection points, because they answer different questions:
 * ``AscendFlashAttnImpl.forward_impl`` reports the arguments as the operator's
   call site actually builds them, which is where a drifted local shows up.
 
+What a positive budget reports is the **first decode step of every request
+batch**, not the first N steps of the run. A run spends its opening steps on
+profiling, warmup and capture, all of them prefill-shaped or dummy; counting
+those would consume the budget before the first request is ever scheduled,
+which is the failure this gate is shaped around. So a prefill step re-arms the
+budget, a capture is skipped without spending it, and the decode step that
+follows a request is the one that gets reported.
+
 Cost model: reading NPU memory back to the host synchronises the stream. That
 is illegal while a graph is being captured and ruinous for timing, so the gate
 defaults to off, caps how many distinct step shapes it reports, and degrades to
@@ -39,8 +47,8 @@ shapes-only whenever a capture is in flight. Records for host-side (CPU)
 tensors keep their values in every mode: reading those costs nothing.
 
 Knobs, documented in ``vllm_ascend/envs.py``:
-``VLLM_ASCEND_FLASH_ATTN_DEBUG`` (0 off, N > 0 at most N shapes per layer,
-N < 0 every step), ``VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS``,
+``VLLM_ASCEND_FLASH_ATTN_DEBUG`` (0 off, N > 0 the first N decode steps of
+every request batch per layer, N < 0 every step), ``VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS``,
 ``VLLM_ASCEND_FLASH_ATTN_DEBUG_MAX_VALUES`` and
 ``VLLM_ASCEND_FLASH_ATTN_DEBUG_FILE``.
 """
@@ -51,6 +59,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
 
@@ -68,8 +77,8 @@ _index = 0
 # Set when emitting raised, so a diagnostics bug can never take the model down
 # more than once.
 _broken = False
-# (op, phase, layer_name) -> the step signatures already reported, for the
-# budget. Keyed per layer so one layer's line cannot hide another's.
+# (op, phase, layer_name) -> the step signatures already reported since the
+# last re-arm. Keyed per layer so one layer's line cannot hide another's.
 _seen: dict[tuple[str, str, str | None], set] = {}
 
 
@@ -113,6 +122,23 @@ def _layer_selected(layer_name: str | None, layers: frozenset[int] | None) -> bo
     if layers is None:
         return True
     return bool(layers & _layer_indices(layer_name))
+
+
+def selected_layer(layer_names: Iterable[str | None]) -> str | None:
+    """First of ``layer_names`` the filter accepts, or None when none is.
+
+    A metadata builder serves a whole KV-cache group and reports one record
+    for all of it, so it has to name a layer that passes
+    ``VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS``. Naming ``layer_names[0]``
+    unconditionally would silently drop the record whenever that layer is not
+    the selected one -- which is half of why a filtered run used to log
+    nothing at all.
+    """
+    layers = _config()[1]
+    for name in layer_names:
+        if _layer_selected(name, layers):
+            return name
+    return None
 
 
 def _capture_active() -> bool:
@@ -217,14 +243,24 @@ def log_operator(
     attributes: dict[str, Any] | None = None,
     layer_name: str | None = None,
     signature: tuple = (),
+    decoding: bool | None = None,
 ) -> None:
     """Report one set of operator operands.
 
     ``phase`` names the collection point (``step`` or ``operator``) and
-    ``signature`` the step shape it belongs to. With a positive budget, only
-    the first N distinct (``stage``, ``signature``) pairs of a phase are
-    reported, per layer, so a single prefill line can no longer swallow the
-    decode line that a "first N steps" budget would have hidden.
+    ``signature`` the step shape it belongs to.
+
+    ``decoding`` says whether the step is a pure decode, and drives the gate
+    when a positive budget is set:
+
+    * ``False`` marks a step that still carries prefill work. It opens a
+      request batch, so it re-arms the budget and stays quiet itself: the
+      thing worth reporting is the decode that follows.
+    * ``True`` marks a decode step. While a graph is being captured it is
+      skipped without spending budget, because a capture runs the body on
+      dummy operands and would otherwise be the only thing ever reported.
+    * ``None`` leaves the record ungated, for call sites that have no such
+      notion.
     """
     global _broken, _index
 
@@ -233,14 +269,23 @@ def log_operator(
     budget, layers, max_values, _ = _config()
     if budget == 0 or not _layer_selected(layer_name, layers):
         return
+    key = (op, phase, layer_name)
+    if decoding is False:
+        # A new request batch starts here. Drop what the previous batch spent
+        # so the decode line is not hidden behind a shape it already used --
+        # decode repeats one shape for thousands of steps, so "already
+        # reported" says nothing about whether this request was seen.
+        _seen.pop(key, None)
+        if budget > 0:
+            return
     try:
         capturing = _capture_active()
         if budget > 0:
-            # One slot per distinct step shape, budgeted per layer: a shape
-            # that made it through stays reported once, a decode step that
-            # repeats the previous step does not spend the remaining budget,
-            # and one layer's line cannot hide another's.
-            reported = _seen.setdefault((op, phase, layer_name), set())
+            if decoding and capturing:
+                # Capture executes the body with dummy operands; spending the
+                # budget here would leave the first real request silent.
+                return
+            reported = _seen.setdefault(key, set())
             step_key = (stage, signature)
             if step_key in reported:
                 return
@@ -256,6 +301,7 @@ def log_operator(
                 "stage": stage,
                 "layer_name": layer_name,
                 "capturing": capturing,
+                "decoding": decoding,
                 # Profiles and warmups build metadata outside a forward pass;
                 # their steps are not inference and should be easy to tell
                 # apart when reading the log.

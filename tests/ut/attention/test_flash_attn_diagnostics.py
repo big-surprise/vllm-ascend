@@ -199,6 +199,70 @@ class TestFlashAttnDiagnostics(unittest.TestCase):
 
         self.assertEqual(len(self.records), 5)
 
+    def test_positive_budget_stays_quiet_through_prefill(self):
+        # Profiling and warmup are prefill-shaped; counting them is what left
+        # a real request with nothing to print.
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
+        self._log(phase="step", decoding=False, signature=("prefill", 512, 512, 512, 1))
+        self._log(phase="step", decoding=False, signature=("prefill", 512, 1024, 512, 1))
+
+        self.assertEqual(self.records, [])
+
+    def test_decode_after_prefill_is_reported_once_per_batch(self):
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
+        self._log(phase="step", decoding=False, signature=("prefill", 1, 32, 32, 1))
+        self._log(phase="step", decoding=True, signature=("decode", 1, 1, 1, 0))
+        self._log(phase="step", decoding=True, signature=("decode", 1, 1, 1, 0))
+
+        # One line for the batch, not one per decode step.
+        self.assertEqual([record["decoding"] for record in self.records], [True])
+
+    def test_next_request_gets_its_own_decode_record(self):
+        # The second batch repeats the first one's shape, so a signature-only
+        # budget would treat it as already reported and stay silent.
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
+        for _ in range(2):
+            self._log(phase="step", decoding=False, signature=("prefill", 1, 32, 32, 1))
+            self._log(phase="step", decoding=True, signature=("decode", 1, 1, 1, 0))
+
+        self.assertEqual(len(self.records), 2)
+
+    def test_capture_does_not_spend_the_decode_budget(self):
+        # Capture runs the body on dummy operands; reporting it would leave
+        # the first real request invisible.
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
+        with mock.patch.object(flash_attn_diagnostics, "_capture_active", return_value=True):
+            self._log(phase="step", decoding=True, signature=("decode", 1, 1, 1, 0))
+
+        self.assertEqual(self.records, [])
+
+        self._log(phase="step", decoding=True, signature=("decode", 1, 1, 1, 0))
+        self.assertEqual(len(self.records), 1)
+        self.assertFalse(self.records[0]["capturing"])
+
+    def test_unfiltered_call_sites_keep_reporting(self):
+        # phase="operator" has no decode notion to gate on and must still
+        # report, including while a graph is being captured.
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
+        with mock.patch.object(flash_attn_diagnostics, "_capture_active", return_value=True):
+            self._log(phase="operator")
+
+        self.assertEqual(len(self.records), 1)
+        self.assertIsNone(self.records[0]["decoding"])
+
+    def test_selected_layer_answers_with_a_layer_the_filter_accepts(self):
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1, VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS="3,7")
+        names = [f"model.layers.{index}.self_attn.attn" for index in (0, 1, 3, 7)]
+
+        self.assertEqual(flash_attn_diagnostics.selected_layer(names), names[2])
+        self.assertIsNone(flash_attn_diagnostics.selected_layer(names[:2]))
+
+    def test_unfiltered_selection_answers_with_the_first_layer(self):
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
+
+        self.assertEqual(flash_attn_diagnostics.selected_layer(["a.0", "a.1"]), "a.0")
+        self.assertIsNone(flash_attn_diagnostics.selected_layer([]))
+
     def test_layer_filter_matches_embedded_indices(self):
         self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1, VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS="3,7")
         self._log(layer_name="model.layers.3.self_attn.attn")

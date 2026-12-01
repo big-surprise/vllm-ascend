@@ -102,14 +102,18 @@ env_variables: dict[str, Callable[[], Any]] = {
     # max_seqlen_kv, layouts) plus the query / block-table / paged-cache
     # shapes. Records come from both the per-step metadata builder and the
     # operator call site, so steps executed by ACL-graph replay (decode) are
-    # covered too. 0 disables; N > 0 reports at most N distinct step shapes per
-    # collection point and layer; N < 0 reports every step. Device tensors are
-    # dumped as shapes only while a graph is being captured. Debug aid; not
-    # sensitive.
+    # covered too. 0 disables; N > 0 reports the first N decode steps of every
+    # request batch per layer -- the prefill that opens a batch re-arms the
+    # count and is itself skipped, so startup profiling, warmup and graph
+    # capture cannot consume it before the first request arrives; N < 0
+    # reports every step, prefill included. Device tensors are dumped as
+    # shapes only while a graph is being captured. Debug aid; not sensitive.
     "VLLM_ASCEND_FLASH_ATTN_DEBUG": lambda: int(os.getenv("VLLM_ASCEND_FLASH_ATTN_DEBUG", "0")),
     # Restrict VLLM_ASCEND_FLASH_ATTN_DEBUG to the listed attention layers,
     # matched by the integers embedded in the layer name ("model.layers.3.attn"
     # -> 3). Default "all"; otherwise comma-separated nonnegative integers.
+    # A per-step record covers a whole KV-cache group and is named after the
+    # first layer this filter accepts, so it survives any honest selection.
     "VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS": lambda: os.getenv("VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS", "all"),
     # Cap on the elements printed per tensor by VLLM_ASCEND_FLASH_ATTN_DEBUG.
     # Default 64; 0 omits values entirely and keeps shapes only.

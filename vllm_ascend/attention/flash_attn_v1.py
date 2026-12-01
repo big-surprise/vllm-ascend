@@ -172,50 +172,59 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
                 int((query_starts_cpu[1:] - query_starts_cpu[:-1]).max()) if metadata.num_reqs else 0
             )
         mask_mode = resolve_flash_attn_mask_mode(metadata.flash_attn_max_seqlen_q)
+        # Missing rather than zero only if the metadata predates the field; a
+        # step is then treated as a decode so the record still shows up instead
+        # of the run silently logging nothing.
+        num_prefills = getattr(metadata, "num_prefills", 0) or 0
         if flash_attn_diagnostics.enabled():
-            # Reported before the early return below, because the steps it
-            # skips (prefill, graph padding) are exactly the ones a decode-only
-            # theory has to rule out. Every operand here is already on the
-            # host, so this neither syncs the device nor disturbs a capture.
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu
-            flash_attn_diagnostics.log_operator(
-                "flash_attn_metadata",
-                phase="step",
-                stage=str(metadata.attn_state),
-                layer_name=self.layer_names[0] if self.layer_names else None,
-                tensors={
-                    "cu_seqlens_q": query_starts_cpu,
-                    "cu_seqlens_kv": None,
-                    "seqused_q": None,
-                    "seqused_kv": None if seq_lens_cpu is None else seq_lens_cpu[: metadata.num_reqs],
-                },
-                attributes={
-                    "num_reqs": metadata.num_reqs,
-                    "num_tokens": metadata.flash_attn_num_tokens,
-                    "num_decodes": getattr(metadata, "num_decodes", None),
-                    "num_prefills": getattr(metadata, "num_prefills", None),
-                    "max_seqlen_q": metadata.flash_attn_max_seqlen_q,
-                    "max_seqlen_kv": -1,
-                    "mask_mode": mask_mode,
-                    "full_graph": full_graph,
-                    "graph_pad_size": common_attn_metadata.graph_pad_size,
-                    "block_table_shape": (
-                        tuple(metadata.block_tables.shape) if metadata.block_tables is not None else None
+            # One record per step covers the whole KV-cache group: every layer
+            # in it plans with these same lengths, so the record is named after
+            # a layer the filter accepts and no layer-specific operand is lost.
+            record_layer = flash_attn_diagnostics.selected_layer(self.layer_names)
+            if record_layer is not None:
+                seq_lens_cpu = common_attn_metadata.seq_lens_cpu
+                flash_attn_diagnostics.log_operator(
+                    "flash_attn_metadata",
+                    phase="step",
+                    stage=str(metadata.attn_state),
+                    layer_name=record_layer,
+                    # Prefill work in the batch means this is not the decode
+                    # step the gate reports: it re-arms the budget instead.
+                    # A step with no token at all is not a decode either.
+                    decoding=num_prefills == 0 and metadata.flash_attn_num_tokens > 0,
+                    tensors={
+                        "cu_seqlens_q": query_starts_cpu,
+                        "cu_seqlens_kv": None,
+                        "seqused_q": None,
+                        "seqused_kv": None if seq_lens_cpu is None else seq_lens_cpu[: metadata.num_reqs],
+                    },
+                    attributes={
+                        "num_reqs": metadata.num_reqs,
+                        "num_tokens": metadata.flash_attn_num_tokens,
+                        "num_decodes": getattr(metadata, "num_decodes", None),
+                        "num_prefills": num_prefills,
+                        "max_seqlen_q": metadata.flash_attn_max_seqlen_q,
+                        "max_seqlen_kv": -1,
+                        "mask_mode": mask_mode,
+                        "full_graph": full_graph,
+                        "graph_pad_size": common_attn_metadata.graph_pad_size,
+                        "block_table_shape": (
+                            tuple(metadata.block_tables.shape) if metadata.block_tables is not None else None
+                        ),
+                        "device_metadata": self._device_metadata_enabled,
+                    },
+                    signature=(
+                        str(metadata.attn_state),
+                        metadata.num_reqs,
+                        metadata.flash_attn_num_tokens,
+                        metadata.flash_attn_max_seqlen_q,
+                        mask_mode,
                     ),
-                    "device_metadata": self._device_metadata_enabled,
-                },
-                signature=(
-                    str(metadata.attn_state),
-                    metadata.num_reqs,
-                    metadata.flash_attn_num_tokens,
-                    metadata.flash_attn_max_seqlen_q,
-                    mask_mode,
-                ),
-            )
+                )
         if (
             not self._device_metadata_enabled
             or metadata.flash_attn_num_tokens <= 0
-            or metadata.num_prefills > 0
+            or num_prefills > 0
         ):
             return metadata
 
