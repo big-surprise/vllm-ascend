@@ -22,6 +22,8 @@ from being the thing that breaks a run.
 """
 
 import os
+import sys
+import types
 import unittest
 from unittest import mock
 
@@ -42,6 +44,7 @@ class TestFlashAttnDiagnostics(unittest.TestCase):
         ):
             os.environ.pop(name, None)
         flash_attn_diagnostics.reset()
+        self._real_capture_active = flash_attn_diagnostics._capture_active
         self._capture = mock.patch.object(flash_attn_diagnostics, "_capture_active", return_value=False)
         self._capture.start()
         self.records = []
@@ -125,14 +128,51 @@ class TestFlashAttnDiagnostics(unittest.TestCase):
         # The metadata builder reads only CPU tensors, so a captured step still
         # reports the lengths it planned with.
         self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
-        self._capture.stop()
-        self._capture = mock.patch.object(flash_attn_diagnostics, "_capture_active", return_value=True)
-        self._capture.start()
-
-        self._log()
+        with mock.patch.object(flash_attn_diagnostics, "_capture_active", return_value=True):
+            self._log()
 
         self.assertTrue(self.records[0]["capturing"])
         self.assertEqual(self.records[0]["tensors"]["cu_seqlens_q"]["values"], [0, 1, 2])
+
+    def test_absent_forward_context_reads_as_not_capturing(self):
+        # Startup profiling builds metadata outside a forward pass, where the
+        # proxy over the forward context raises rather than answering.
+        with (
+            mock.patch.object(flash_attn_diagnostics, "_capture_active", self._real_capture_active),
+            mock.patch.object(flash_attn_diagnostics, "is_forward_context_available", return_value=False),
+        ):
+            self.assertFalse(flash_attn_diagnostics._capture_active())
+
+    def test_forward_context_capturing_flag_is_honoured(self):
+        context = types.ModuleType("vllm_ascend.ascend_forward_context")
+        context._EXTRA_CTX = types.SimpleNamespace(capturing=True)
+        with (
+            mock.patch.object(flash_attn_diagnostics, "_capture_active", self._real_capture_active),
+            mock.patch.object(flash_attn_diagnostics, "is_forward_context_available", return_value=True),
+            mock.patch.dict(sys.modules, {"vllm_ascend.ascend_forward_context": context}),
+        ):
+            self.assertTrue(flash_attn_diagnostics._capture_active())
+
+    def test_absent_forward_context_keeps_diagnostics_alive(self):
+        # Regression: this raised from the proxy, and the blanket handler then
+        # switched the diagnostics off for the rest of the run.
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=1)
+        with (
+            mock.patch.object(flash_attn_diagnostics, "_capture_active", self._real_capture_active),
+            mock.patch.object(flash_attn_diagnostics, "is_forward_context_available", return_value=False),
+        ):
+            self._log()
+
+        self.assertEqual(len(self.records), 1)
+        self.assertTrue(flash_attn_diagnostics.enabled())
+
+    def test_record_reports_whether_a_forward_context_was_set(self):
+        self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=-1)
+        for available in (False, True):
+            with mock.patch.object(flash_attn_diagnostics, "is_forward_context_available", return_value=available):
+                self._log(signature=(available,))
+
+        self.assertEqual([record["in_forward_context"] for record in self.records], [False, True])
 
     def test_budget_spends_one_slot_per_distinct_step_shape(self):
         self._arm(VLLM_ASCEND_FLASH_ATTN_DEBUG=2)

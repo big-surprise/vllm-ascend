@@ -55,6 +55,7 @@ from functools import lru_cache
 from typing import Any
 
 import torch
+from vllm.forward_context import is_forward_context_available
 from vllm.logger import logger
 
 from vllm_ascend import envs
@@ -116,10 +117,15 @@ def _layer_selected(layer_name: str | None, layers: frozenset[int] | None) -> bo
 
 def _capture_active() -> bool:
     """True while an ACL graph is being captured: no host read is legal then."""
-    from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+    # ``_EXTRA_CTX`` is a proxy over the forward context: reading it outside a
+    # forward pass raises instead of returning a default, and startup profiling
+    # builds metadata exactly there. Ask whether the context exists first, the
+    # same way lora_ops reads the flag.
+    if is_forward_context_available():
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-    if getattr(_EXTRA_CTX, "capturing", False):
-        return True
+        if getattr(_EXTRA_CTX, "capturing", False):
+            return True
     npu = getattr(torch, "npu", None)
     if npu is None:
         return False
@@ -250,6 +256,10 @@ def log_operator(
                 "stage": stage,
                 "layer_name": layer_name,
                 "capturing": capturing,
+                # Profiles and warmups build metadata outside a forward pass;
+                # their steps are not inference and should be easy to tell
+                # apart when reading the log.
+                "in_forward_context": is_forward_context_available(),
                 "call_index": _index,
                 "monotonic_ns": time.monotonic_ns(),
                 "attributes": {key: _plain(value) for key, value in (attributes or {}).items()},
