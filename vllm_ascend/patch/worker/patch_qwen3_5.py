@@ -43,6 +43,7 @@ from vllm_ascend.ops.gdn import (
     initialize_packed_conv_weight,
 )
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
+from vllm_ascend.ops import attention_gate  # noqa: F401 (registers ascend_sigmoid_mul)
 from vllm_ascend.ops.mlp_weight_prefetch import dense_mlp_with_prefetch
 from vllm_ascend.ops.shared_quant_proj import project_with_shared_quant
 from vllm_ascend.ops.triton.linearnorm import split_qkv_cache  # noqa: F401 - register cache fusion ops
@@ -176,6 +177,8 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 attn_output = torch.ops.vllm.attention_gate_with_prefetch(
                     attn_output, gate, self.o_proj.weight, o_proj_ratio
                 )
+            elif get_ascend_config().ascend_fusion_config.fusion_ops_sigmoid_mul:
+                attn_output = torch.ops.vllm.ascend_sigmoid_mul(attn_output, gate)
             else:
                 gate = torch.sigmoid(gate)
                 attn_output = attn_output * gate
