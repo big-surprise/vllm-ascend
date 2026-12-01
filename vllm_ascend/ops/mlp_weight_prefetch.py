@@ -129,16 +129,30 @@ def _all_reduce_prefetch_target(prefix):
     return _attention_gate_up_target(prefix) or _next_layer_input_proj_target(prefix)
 
 
+def input_norm_qkv_prefetch_target(layer):
+    """Find the QKV prefetch issued by the preceding decoder's down_proj."""
+    down = getattr(getattr(layer, "mlp", None), "down_proj", None)
+    prefix = getattr(down, "prefix", "")
+    idx = layer_idx_from_prefix(prefix)
+    layers = layers_of_model_instance(_EXTRA_CTX.model_instance)
+    if layers is None or idx is None or idx <= 0 or idx >= len(layers) or layers[idx] is not layer:
+        return None
+    previous_down = getattr(getattr(layers[idx - 1], "mlp", None), "down_proj", None)
+    previous_prefix = getattr(previous_down, "prefix", "")
+    return _next_layer_input_proj_target(previous_prefix) if previous_prefix else None
+
+
 def attention_all_reduce_with_prefetch(output, prefix):
     # MatmulAllreduceRowParallelOp already calls this inside a custom op.
     target = _all_reduce_prefetch_target(prefix)
     if target is None:
         return tensor_model_parallel_all_reduce(output)
-    return all_reduce_with_weight_prefetch(output, target[0], target[1], prefix.endswith(".mlp.down_proj"))
+    reduce_first = prefix.endswith(".mlp.down_proj")
+    return all_reduce_with_weight_prefetch(output, target[0], target[1], reduce_first, True)
 
 
 def all_reduce_with_weight_prefetch(
-    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool
+    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool, defer_join: bool = False
 ) -> torch.Tensor:
     """Keep the token gate and stream operations opaque to torch.compile.
 
@@ -163,12 +177,15 @@ def all_reduce_with_weight_prefetch(
     else:
         stream = _start_prefetch(weight, output, ratio)
         output = tensor_model_parallel_all_reduce(output)
-    _finish_prefetch(stream)
+    # Model-owned prefetches join after the consumer's AddRmsNorm. Standalone
+    # callers retain the join here because they have no matching norm op.
+    if not defer_join:
+        _finish_prefetch(stream)
     return output
 
 
 def _all_reduce_with_weight_prefetch_fake(
-    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool
+    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool, defer_join: bool = False
 ) -> torch.Tensor:
     return torch.empty_like(output)
 
@@ -206,15 +223,24 @@ def prefetch_gemma_rms_norm(
     ratio: float,
     attention_prefix: str = "",
     effective_norm_weight: bool = False,
+    join_existing_prefetch: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Repeat the runtime eligibility check, not a Python trace-time token
     # decision. Other reductions retain the Norm-overlap fallback.
-    prefetched = (
-        attention_prefix != ""
-        and 0 < x.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
-        and _attention_gate_up_target(attention_prefix) is not None
-    )
-    stream = None if prefetched else _start_prefetch(weight, x, ratio)
+    if join_existing_prefetch:
+        stream = (
+            prefetch_stream()
+            if _prefetch_size(weight, ratio) > 0 and 0 < x.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
+            else None
+        )
+    else:
+        target = _attention_gate_up_target(attention_prefix) if attention_prefix else None
+        prefetched = (
+            target is not None
+            and _prefetch_size(target[0], target[1]) > 0
+            and 0 < x.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
+        )
+        stream = prefetch_stream() if prefetched else _start_prefetch(weight, x, ratio)
     scale = norm_weight if effective_norm_weight else 1.0 + norm_weight
     if enable_custom_op():
         output, _, residual_out = torch.ops._C_ascend.npu_add_rms_norm_bias(x, residual, scale, None, epsilon)
@@ -233,6 +259,7 @@ def _prefetch_gemma_rms_norm_fake(
     ratio: float,
     attention_prefix: str = "",
     effective_norm_weight: bool = False,
+    join_existing_prefetch: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty_like(x), torch.empty_like(residual)
 

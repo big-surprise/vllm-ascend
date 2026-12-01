@@ -429,8 +429,9 @@ class AscendRowParallelLinear(RowParallelLinear):
                 output_parallel = self.quant_method.apply(self, input_, bias_)
                 # Shape gating must happen inside the custom op, after
                 # tracing, so decode captures retain the prefetch path.
+                reduce_first = self.prefix.endswith(".mlp.down_proj")
                 output = torch.ops.vllm.all_reduce_with_weight_prefetch(
-                    output_parallel, _probe_target[0], _probe_target[1], self.prefix.endswith(".mlp.down_proj")
+                    output_parallel, _probe_target[0], _probe_target[1], reduce_first, True
                 )
                 if not self.return_bias:
                     return output

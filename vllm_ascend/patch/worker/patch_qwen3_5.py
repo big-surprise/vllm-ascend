@@ -44,7 +44,7 @@ from vllm_ascend.ops.gdn import (
 )
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
 from vllm_ascend.ops import attention_gate  # noqa: F401 (registers ascend_sigmoid_mul)
-from vllm_ascend.ops.mlp_weight_prefetch import dense_mlp_with_prefetch
+from vllm_ascend.ops.mlp_weight_prefetch import dense_mlp_with_prefetch, input_norm_qkv_prefetch_target
 from vllm_ascend.ops.shared_quant_proj import project_with_shared_quant
 from vllm_ascend.ops.triton.linearnorm import split_qkv_cache  # noqa: F401 - register cache fusion ops
 from vllm_ascend.patch.worker.patch_qwen3_5_gdn_split import apply_gdn_qkv_split_patch
@@ -232,7 +232,21 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            qkv_target = input_norm_qkv_prefetch_target(self)
+            if qkv_target is None:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            else:
+                hidden_states, residual = torch.ops.vllm.prefetch_gemma_rms_norm(
+                    hidden_states,
+                    residual,
+                    gemma_norm_weight(self.input_layernorm),
+                    qkv_target[0],
+                    self.input_layernorm.variance_epsilon,
+                    qkv_target[1],
+                    "",
+                    True,
+                    True,
+                )
 
         # Attention (full and GDN) needs the full token sequence, and its input
         # projection all-gathers the shard itself - behind the projection's

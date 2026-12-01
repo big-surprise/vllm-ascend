@@ -74,6 +74,54 @@ def test_runtime_token_gate_and_fence_order(prefetch_runtime, tokens, reduce_fir
         assert not requests
 
 
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
+    events, requests = prefetch_runtime
+    weight = torch.empty(16, 8)
+    monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda prefix: (weight, ratio))
+    monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
+
+    def add_rms_norm(x, residual, scale, epsilon):
+        events.append("norm")
+        return x, None, residual
+
+    monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", add_rms_norm)
+    x = torch.randn(1, 8)
+    reduced = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, ratio, False, True)
+    prefetch.prefetch_gemma_rms_norm(
+        reduced, x, torch.ones(8), weight, 1e-6, ratio, "model.layers.0.self_attn.o_proj"
+    )
+    if ratio:
+        assert events == ["fork", "prefetch", "reduce", "norm", "join"]
+        assert len(requests) == 1
+    else:
+        assert events == ["reduce", "norm"]
+        assert not requests
+
+
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+def test_next_qkv_prefetch_joins_after_input_norm(prefetch_runtime, monkeypatch, ratio):
+    events, requests = prefetch_runtime
+    weight = torch.empty(16, 8)
+    monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
+
+    def add_rms_norm(x, residual, scale, epsilon):
+        events.append("norm")
+        return x, None, residual
+
+    monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", add_rms_norm)
+    x = torch.randn(1, 8)
+    reduced = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, ratio, True, True)
+    prefetch.prefetch_gemma_rms_norm(reduced, x, torch.ones(8), weight, 1e-6, ratio, "", True, True)
+    if ratio:
+        assert events == ["fork", "reduce", "prefetch", "norm", "join"]
+        assert len(requests) == 1
+        assert requests[0][1] is None
+    else:
+        assert events == ["reduce", "norm"]
+        assert not requests
+
+
 @pytest.mark.parametrize("ratio", [0.0, 0.5, 1.0])
 def test_ratio_and_byte_cap(prefetch_runtime, monkeypatch, ratio):
     events, requests = prefetch_runtime
@@ -144,9 +192,14 @@ def test_unsupported_row_path_keeps_norm_fallback(decoder_layers, name, value):
 def test_next_qkv_supports_split_fused_and_full_attention(decoder_layers, projection_name):
     weight = torch.empty(4, 8)
     attn = SimpleNamespace(**{projection_name: SimpleNamespace(weight=weight)})
-    decoder_layers[1] = SimpleNamespace(**{("self_attn" if projection_name == "qkv_proj" else "linear_attn"): attn})
+    decoder_layers[1] = SimpleNamespace(
+        **{("self_attn" if projection_name == "qkv_proj" else "linear_attn"): attn},
+        mlp=SimpleNamespace(down_proj=row_projection("language_model.model.layers.1.mlp.down_proj")),
+    )
     prefix = decoder_layers[0].mlp.down_proj.prefix
     assert prefetch._next_layer_input_proj_target(prefix)[0] is weight
+    assert prefetch.input_norm_qkv_prefetch_target(decoder_layers[1])[0] is weight
+    assert prefetch.input_norm_qkv_prefetch_target(decoder_layers[0]) is None
     assert prefetch._next_layer_input_proj_target(prefix.replace("layers.0", "layers.1")) is None
 
 
