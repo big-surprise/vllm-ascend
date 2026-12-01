@@ -246,7 +246,6 @@ class ACLGraphWrapper:
             if self.enable_super_kernel:
                 aclgraph.super_kernel_optimize(
                     optimize_options={
-                        "aggressive_opt_strategies": {"task_breaker_bypass": 1},
                     },
                 )
                 logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
