@@ -34,6 +34,7 @@ except ImportError:
     Qwen3_5MultiTokenPredictor = None
     IntermediateTensors = None
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm_ascend.ops.gdn import (
@@ -44,6 +45,7 @@ from vllm_ascend.ops.gdn import (
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
 from vllm_ascend.ops.mlp_weight_prefetch import dense_mlp_with_prefetch
 from vllm_ascend.ops.shared_quant_proj import project_with_shared_quant
+from vllm_ascend.ops.triton.linearnorm import split_qkv_cache  # noqa: F401 - register cache fusion ops
 from vllm_ascend.patch.worker.patch_qwen3_5_gdn_split import apply_gdn_qkv_split_patch
 from vllm_ascend.utils import enable_dense_sp, get_weight_prefetch_method
 
@@ -55,6 +57,32 @@ _GDN_ORIGINAL_FORWARD = _GDN_PATCH_TARGET.forward
 def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     """Return whether a Qwen3.5 attention layer exposes multimodal RoPE."""
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
+
+
+def _use_split_cache_fusion(attention: Qwen3NextAttention) -> bool:
+    # Only the Flash backend consumes cache-only K/V for both prefill/decode.
+    # Exclude sharing, CP and connectors: their load/write fences belong to
+    # the canonical attention wrapper and must not be moved before it.
+    cfg = get_ascend_config()
+    if not cfg.ascend_fusion_config.fusion_ops_split_qkv_cache:
+        return False
+    from vllm_ascend.attention.flash_attn_v1 import AscendFlashAttnImpl
+
+    impl = attention.attn.impl
+    if not isinstance(impl, AscendFlashAttnImpl):
+        return False
+    vllm_config = impl.vllm_config
+    return (
+        vllm_config.kv_transfer_config is None
+        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and vllm_config.parallel_config.decode_context_parallel_size == 1
+        and attention.attn.kv_sharing_target_layer_name is None
+        and attention.num_heads == 6
+        and attention.num_kv_heads == 1
+        and attention.head_dim == 256
+        and attention.rotary_emb.rotary_dim == 64
+        and attention.attn_output_gate
+    )
 
 
 class AscendQwen3NextAttention(Qwen3NextAttention):
@@ -89,23 +117,41 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         if _uses_multimodal_rope(self):
             # The kernel reads raw (possibly strided or 1D MTP) positions and
             # gathers the cache itself, avoiding separate Slice/Index kernels.
-            q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
-                qkv=qkv,
-                q_weight=gemma_norm_weight(self.q_norm),
-                k_weight=gemma_norm_weight(self.k_norm),
-                cos_sin=self.rotary_emb.cos_sin_cache,
-                num_q_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_size=self.head_dim,
-                eps=self.config.rms_norm_eps,
-                mrope_section=self.rotary_emb.mrope_section,
-                is_interleaved=self.rotary_emb.mrope_interleaved,
-                rope_dim=self.rotary_emb.rotary_dim,
-                has_gate=self.attn_output_gate,
-                o_proj_weight=self.o_proj.weight if o_proj_ratio > 0 else None,
-                o_proj_ratio=o_proj_ratio,
-                positions=positions,
-            )
+            if _use_split_cache_fusion(self):
+                q, gate = torch.ops.vllm.ascend_qwen_split_cache(
+                    qkv,
+                    gemma_norm_weight(self.q_norm),
+                    gemma_norm_weight(self.k_norm),
+                    self.rotary_emb.cos_sin_cache,
+                    positions,
+                    self.attn.layer_name,
+                    self.config.rms_norm_eps,
+                    self.rotary_emb.mrope_section,
+                    self.rotary_emb.mrope_interleaved,
+                    self.o_proj.weight if o_proj_ratio > 0 else None,
+                    o_proj_ratio,
+                )
+                # Cache update is ordered through Q; None prevents a second
+                # scatter in the normal attention wrapper.
+                k = v = None
+            else:
+                q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+                    qkv=qkv,
+                    q_weight=gemma_norm_weight(self.q_norm),
+                    k_weight=gemma_norm_weight(self.k_norm),
+                    cos_sin=self.rotary_emb.cos_sin_cache,
+                    num_q_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_size=self.head_dim,
+                    eps=self.config.rms_norm_eps,
+                    mrope_section=self.rotary_emb.mrope_section,
+                    is_interleaved=self.rotary_emb.mrope_interleaved,
+                    rope_dim=self.rotary_emb.rotary_dim,
+                    has_gate=self.attn_output_gate,
+                    o_proj_weight=self.o_proj.weight if o_proj_ratio > 0 else None,
+                    o_proj_ratio=o_proj_ratio,
+                    positions=positions,
+                )
         else:
             if self.attn_output_gate:
                 q_gate, k, v = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)

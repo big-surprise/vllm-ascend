@@ -307,6 +307,77 @@ def split_qkv_rmsnorm_mrope_kernel(
             tl.store(out_gate_offset + tl.arange(0, gate_size), in_gate_tensor)
 
 
+@triton.jit
+def split_qkv_rmsnorm_mrope_decode_kernel(
+    qkv_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    cache_ptr,
+    positions_ptr,
+    out_q_ptr,
+    out_k_ptr,
+    out_v_ptr,
+    out_gate_ptr,
+    EPS: tl.constexpr,
+    SECTION_T: tl.constexpr,
+    SECTION_H: tl.constexpr,
+    SECTION_W: tl.constexpr,
+    INTERLEAVED: tl.constexpr,
+    PLANE_STRIDE: tl.constexpr,
+    POSITION_TOKEN_STRIDE: tl.constexpr,
+    CACHE_ROW_STRIDE: tl.constexpr,
+    CACHE_COL_STRIDE: tl.constexpr,
+    CACHE_SIZE: tl.constexpr,
+):
+    # Qwen3.6-27B TP4 decode: six gated Q heads and one K/V head.
+    # Each program owns one head rather than serializing all heads on one AIV.
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    qkv_ptr += token * 3584
+    positions_ptr += token * POSITION_TOKEN_STRIDE
+    out_q_ptr += token * 1536
+    out_gate_ptr += token * 1536
+    out_k_ptr += token * 256
+    out_v_ptr += token * 256
+    is_q = head < 6
+    d = tl.arange(0, 256)
+    src = tl.where(is_q, head * 512, 3072)
+    x = tl.load(qkv_ptr + src + d).to(tl.float32)
+    qw = tl.load(q_weight_ptr + d, mask=is_q, other=0)
+    kw = tl.load(k_weight_ptr + d, mask=~is_q, other=0)
+    weight = tl.where(is_q, qw, kw)
+    variance = tl.sum(x * x, 0) / 256
+    normalized = (x * (1 / tl.sqrt(variance + EPS))) * weight
+
+    lane = tl.arange(0, 32)
+    if INTERLEAVED:
+        h = ((lane % 3) == 1) & (lane <= 3 * SECTION_H)
+        w = ((lane % 3) == 2) & (lane <= 3 * SECTION_W)
+    else:
+        h = (lane >= SECTION_T) & (lane < SECTION_T + SECTION_H)
+        w = (lane >= SECTION_T + SECTION_H) & (lane < SECTION_T + SECTION_H + SECTION_W)
+    t_pos = tl.load(positions_ptr).to(tl.int64)
+    h_pos = tl.load(positions_ptr + PLANE_STRIDE).to(tl.int64)
+    w_pos = tl.load(positions_ptr + 2 * PLANE_STRIDE).to(tl.int64)
+    position = tl.where(h, h_pos, tl.where(w, w_pos, t_pos))
+    position = tl.where(position < 0, position + CACHE_SIZE, position)
+    cache_offset = position * CACHE_ROW_STRIDE + lane * CACHE_COL_STRIDE
+    cos = tl.load(cache_ptr + cache_offset).to(qkv_ptr.dtype.element_ty).to(tl.float32)
+    sin = tl.load(cache_ptr + cache_offset + 32 * CACHE_COL_STRIDE).to(qkv_ptr.dtype.element_ty).to(tl.float32)
+    x1 = extract_slice(normalized, offsets=(0,), sizes=(32,), strides=(1,))
+    x2 = extract_slice(normalized, offsets=(32,), sizes=(32,), strides=(1,))
+    first = (-x2) * sin + x1 * cos
+    second = x1 * sin + x2 * cos
+    result = insert_slice(normalized, first, offsets=(0,), sizes=(32,), strides=(1,))
+    result = insert_slice(result, second, offsets=(32,), sizes=(32,), strides=(1,))
+    tl.store(out_q_ptr + head * 256 + d, result, mask=is_q)
+    tl.store(out_k_ptr + d, result, mask=~is_q)
+    gate = tl.load(qkv_ptr + head * 512 + 256 + d, mask=is_q, other=0)
+    tl.store(out_gate_ptr + head * 256 + d, gate, mask=is_q)
+    value = tl.load(qkv_ptr + 3328 + d, mask=~is_q, other=0)
+    tl.store(out_v_ptr + d, value, mask=~is_q)
+
+
 def triton_split_qkv_rmsnorm_mrope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -372,44 +443,83 @@ def triton_split_qkv_rmsnorm_mrope(
         if cos_sin.ndim != 2 or cos_sin.shape[1] != rope_dim:
             raise ValueError("cos_sin cache must have shape [max_position, rope_dim]")
 
-    split_qkv_rmsnorm_mrope_kernel[(block_dim,)](
-        qkv,
-        q_weight,
-        q_bias,
-        k_weight,
-        k_bias,
-        cos_sin,
-        positions,
-        q_output,
-        k_output,
-        v_output,
-        gate_output,
-        num_tokens,
-        front_core_num,
-        num_tokens_each_front_core,
-        num_tokens_each_tail_core,
-        num_q_heads,
-        num_kv_heads,
-        head_size,
-        q_size,
-        kv_size,
-        eps,
-        mrope_section[0],
-        mrope_section[1],
-        mrope_section[2],
-        has_bias,
-        is_interleaved,
-        rope_dim,
-        rope_dim // 2,
-        IS_PARTIAL_ROPE,
-        gate_size,
-        positions is not None,
-        positions.stride(0) if positions is not None and positions.ndim == 2 else 0,
-        positions.stride(-1) if positions is not None else 0,
-        cos_sin.stride(0) if positions is not None else 0,
-        cos_sin.stride(1) if positions is not None else 1,
-        cos_sin.shape[0] if positions is not None else 0,
-    )
+    # Head-parallel work is intended for small decode batches; keep large
+    # prefill tiles on the token-parallel generic kernel.
+    if (
+        0 < num_tokens <= 32
+        and positions is not None
+        and has_gate
+        and not has_bias
+        and k_bias is None
+        and num_q_heads == 6
+        and num_kv_heads == 1
+        and head_size == 256
+        and rope_dim == 64
+        and qkv.dtype == torch.bfloat16
+        and qkv.is_contiguous()
+        and q_weight.is_contiguous()
+        and k_weight.is_contiguous()
+    ):
+        split_qkv_rmsnorm_mrope_decode_kernel[(num_tokens, 7)](
+            qkv,
+            q_weight,
+            k_weight,
+            cos_sin,
+            positions,
+            q_output,
+            k_output,
+            v_output,
+            gate_output,
+            eps,
+            mrope_section[0],
+            mrope_section[1],
+            mrope_section[2],
+            is_interleaved,
+            positions.stride(0) if positions.ndim == 2 else 0,
+            positions.stride(-1),
+            cos_sin.stride(0),
+            cos_sin.stride(1),
+            cos_sin.shape[0],
+        )
+    else:
+        split_qkv_rmsnorm_mrope_kernel[(block_dim,)](
+            qkv,
+            q_weight,
+            q_bias,
+            k_weight,
+            k_bias,
+            cos_sin,
+            positions,
+            q_output,
+            k_output,
+            v_output,
+            gate_output,
+            num_tokens,
+            front_core_num,
+            num_tokens_each_front_core,
+            num_tokens_each_tail_core,
+            num_q_heads,
+            num_kv_heads,
+            head_size,
+            q_size,
+            kv_size,
+            eps,
+            mrope_section[0],
+            mrope_section[1],
+            mrope_section[2],
+            has_bias,
+            is_interleaved,
+            rope_dim,
+            rope_dim // 2,
+            IS_PARTIAL_ROPE,
+            gate_size,
+            positions is not None,
+            positions.stride(0) if positions is not None and positions.ndim == 2 else 0,
+            positions.stride(-1) if positions is not None else 0,
+            cos_sin.stride(0) if positions is not None else 0,
+            cos_sin.stride(1) if positions is not None else 1,
+            cos_sin.shape[0] if positions is not None else 0,
+        )
     if o_proj_weight is not None and o_proj_ratio > 0:
         # Fork o_proj's prefetch here, inside this mutating op, so compilation
         # cannot discard it or move it past the attention core -- the same

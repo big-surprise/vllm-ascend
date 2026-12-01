@@ -192,6 +192,10 @@ class AscendFusionConfig:
         fusion_ops_mega_gdn_decode: Use the xLLM MegaGdnDecode operator for
             BF16, non-speculative, pure decode batches on Ascend 950. Requires
             the custom OPP package; unsupported batches keep the existing path.
+        fusion_ops_split_qkv_cache: Fuse Qwen3.5/3.6 BF16 TP4 decode
+            split, Q/K RMSNorm, MRoPE and paged KV cache writes with the
+            Flash Attention backend, including batched and padded decode.
+            Prefill uses the existing split and cache writer. Disabled by default.
         overlap_gdn_qkvz_ba: Overlap the Vector BA projection with the QKVZ
             projection for Qwen3.5 BF16 single-token decode on Ascend950.
     """
@@ -200,6 +204,7 @@ class AscendFusionConfig:
     fusion_ops_gdn_gate_norm: bool = False
     fusion_ops_mega_gdn_decode: bool = False
     overlap_gdn_qkvz_ba: bool = False
+    fusion_ops_split_qkv_cache: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
