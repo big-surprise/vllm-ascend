@@ -43,6 +43,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
+from vllm_ascend.attention import flash_attn_diagnostics
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -68,6 +69,15 @@ FLASH_ATTN_LAYOUT_PA_BBND = "PA_BBND"
 # The operator doc restricts D to 64/72/128/256 for the shared-KV
 # non-quantized interface (QK and V head dims must match here).
 FLASH_ATTN_SUPPORTED_HEAD_DIMS = (64, 72, 128, 256)
+
+
+def resolve_flash_attn_mask_mode(max_seqlen_q: int) -> int:
+    """NO_MASK is safe only when the bound is one query row per request.
+
+    Shared by the plan derivation and the operator call so the mask the
+    operator receives cannot drift from the one the plan was built for.
+    """
+    return FLASH_ATTN_MASK_MODE_NO_MASK if max_seqlen_q == 1 else FLASH_ATTN_MASK_MODE_CAUSAL
 
 
 def _copy_flash_lengths(
@@ -151,7 +161,8 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
         # while reshape_and_cache still writes only num_actual_tokens real K/V.
         query_starts_cpu = common_attn_metadata.query_start_loc_cpu[: metadata.num_reqs + 1]
         metadata.flash_attn_num_tokens = int(query_starts_cpu[-1])
-        if getattr(self.vllm_config.compilation_config, "cudagraph_mode", None) == CUDAGraphMode.FULL:
+        full_graph = getattr(self.vllm_config.compilation_config, "cudagraph_mode", None) == CUDAGraphMode.FULL
+        if full_graph:
             # Replay can redistribute a fixed graph bucket among requests.
             # A plan captured with the dummy run's exact max would be too small
             # for a later step. The bucket's token count is a stable bound.
@@ -159,6 +170,47 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
         else:
             metadata.flash_attn_max_seqlen_q = (
                 int((query_starts_cpu[1:] - query_starts_cpu[:-1]).max()) if metadata.num_reqs else 0
+            )
+        mask_mode = resolve_flash_attn_mask_mode(metadata.flash_attn_max_seqlen_q)
+        if flash_attn_diagnostics.enabled():
+            # Reported before the early return below, because the steps it
+            # skips (prefill, graph padding) are exactly the ones a decode-only
+            # theory has to rule out. Every operand here is already on the
+            # host, so this neither syncs the device nor disturbs a capture.
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu
+            flash_attn_diagnostics.log_operator(
+                "flash_attn_metadata",
+                phase="step",
+                stage=str(metadata.attn_state),
+                layer_name=self.layer_names[0] if self.layer_names else None,
+                tensors={
+                    "cu_seqlens_q": query_starts_cpu,
+                    "cu_seqlens_kv": None,
+                    "seqused_q": None,
+                    "seqused_kv": None if seq_lens_cpu is None else seq_lens_cpu[: metadata.num_reqs],
+                },
+                attributes={
+                    "num_reqs": metadata.num_reqs,
+                    "num_tokens": metadata.flash_attn_num_tokens,
+                    "num_decodes": getattr(metadata, "num_decodes", None),
+                    "num_prefills": getattr(metadata, "num_prefills", None),
+                    "max_seqlen_q": metadata.flash_attn_max_seqlen_q,
+                    "max_seqlen_kv": -1,
+                    "mask_mode": mask_mode,
+                    "full_graph": full_graph,
+                    "graph_pad_size": common_attn_metadata.graph_pad_size,
+                    "block_table_shape": (
+                        tuple(metadata.block_tables.shape) if metadata.block_tables is not None else None
+                    ),
+                    "device_metadata": self._device_metadata_enabled,
+                },
+                signature=(
+                    str(metadata.attn_state),
+                    metadata.num_reqs,
+                    metadata.flash_attn_num_tokens,
+                    metadata.flash_attn_max_seqlen_q,
+                    mask_mode,
+                ),
             )
         if (
             not self._device_metadata_enabled
@@ -173,7 +225,8 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
         num_reqs = metadata.num_reqs
         num_tokens = metadata.flash_attn_num_tokens
         max_seqlen_q = metadata.flash_attn_max_seqlen_q
-        mask_mode = FLASH_ATTN_MASK_MODE_NO_MASK if max_seqlen_q == 1 else FLASH_ATTN_MASK_MODE_CAUSAL
+        # mask_mode was resolved from this same max_seqlen_q above, before the
+        # diagnostics record, so the plan and the record cannot disagree.
         shared_key = (
             id(metadata.query_start_loc_gpu),
             id(metadata.seq_lens_gpu),
@@ -488,10 +541,12 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
             max_seqlen_q = attn_metadata.max_query_len if attn_metadata.max_query_len is not None else 1
 
         # NO_MASK is safe only when the bound is one row per request.
-        mask_mode = FLASH_ATTN_MASK_MODE_NO_MASK if max_seqlen_q == 1 else FLASH_ATTN_MASK_MODE_CAUSAL
+        mask_mode = resolve_flash_attn_mask_mode(max_seqlen_q)
 
         fa_metadata = getattr(attn_metadata, "flash_attn_async_plan", None)
+        plan_source = "builder_async"
         if fa_metadata is None:
+            plan_source = "inline"
             cu_seqlens_q, seqused_kv = self._flash_attn_step_lengths(attn_metadata, num_tokens)
             fa_metadata = self._get_flash_attn_metadata(
                 attn_metadata,
@@ -515,22 +570,66 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # The doc forbids attn_mask under NO_MASK and requires the fixed
         # 2048x2048 lower-triangular int8 mask under CAUSAL, so the two
         # travel together.
+        attn_mask = None if mask_mode == FLASH_ATTN_MASK_MODE_NO_MASK else self._flash_attn_int8_mask(attn_metadata)
+        # The operands the operator does not use stay named locals, so the
+        # diagnostics record below and the call itself cannot drift apart.
+        cu_seqlens_kv = None
+        seqused_q = None
+        if flash_attn_diagnostics.enabled():
+            flash_attn_diagnostics.log_operator(
+                "flash_attn",
+                phase="operator",
+                stage=plan_source,
+                layer_name=getattr(self, "_layer_name", None),
+                tensors={
+                    "query": query,
+                    "block_table": block_table,
+                    "cu_seqlens_q": cu_seqlens_q,
+                    "cu_seqlens_kv": cu_seqlens_kv,
+                    "seqused_q": seqused_q,
+                    "seqused_kv": seqused_kv,
+                    "attn_mask": attn_mask,
+                },
+                attributes={
+                    "num_heads": self.num_heads,
+                    "num_kv_heads": self.num_kv_heads,
+                    "head_size": self.head_size,
+                    "num_tokens": num_tokens,
+                    "num_reqs": attn_metadata.num_reqs,
+                    "max_seqlen_q": max_seqlen_q,
+                    "max_seqlen_kv": -1,
+                    "mask_mode": mask_mode,
+                    "softmax_scale": self.scale,
+                    "has_sinks": self.sinks is not None,
+                    "win_left": -1,
+                    "win_right": -1,
+                    "layout_q": FLASH_ATTN_LAYOUT_TND,
+                    "layout_kv": FLASH_ATTN_LAYOUT_PA_BBND,
+                    "layout_out": FLASH_ATTN_LAYOUT_TND,
+                    "key_cache_shape": tuple(self.key_cache.shape),
+                    "value_cache_shape": tuple(self.value_cache.shape),
+                    # The plan is opaque to the host; only its geometry is read.
+                    "metadata_shape": (
+                        tuple(fa_metadata.shape) if isinstance(fa_metadata, torch.Tensor) else None
+                    ),
+                    "attn_state": str(attn_metadata.attn_state),
+                },
+                signature=(num_tokens, attn_metadata.num_reqs, max_seqlen_q, mask_mode),
+            )
         result = attention_op(
             query,
             self.key_cache,
             self.value_cache,
             block_table=block_table,
             cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_kv=None,
-            seqused_q=None,
+            cu_seqlens_kv=cu_seqlens_kv,
+            seqused_q=seqused_q,
             seqused_kv=seqused_kv,
             sinks=self.sinks,
             metadata=fa_metadata,
             softmax_scale=self.scale,
             mask_mode=mask_mode,
-            attn_mask=(
-                None if mask_mode == FLASH_ATTN_MASK_MODE_NO_MASK else self._flash_attn_int8_mask(attn_metadata)
-            ),
+            attn_mask=attn_mask,
             win_left=-1,
             win_right=-1,
             max_seqlen_q=max_seqlen_q,

@@ -97,6 +97,27 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Dump the operands handed to the CANN flash_attn operators (cu_seqlens_q,
+    # cu_seqlens_kv, seqused_q, seqused_kv, mask_mode, max_seqlen_q,
+    # max_seqlen_kv, layouts) plus the query / block-table / paged-cache
+    # shapes. Records come from both the per-step metadata builder and the
+    # operator call site, so steps executed by ACL-graph replay (decode) are
+    # covered too. 0 disables; N > 0 reports at most N distinct step shapes per
+    # collection point and layer; N < 0 reports every step. Device tensors are
+    # dumped as shapes only while a graph is being captured. Debug aid; not
+    # sensitive.
+    "VLLM_ASCEND_FLASH_ATTN_DEBUG": lambda: int(os.getenv("VLLM_ASCEND_FLASH_ATTN_DEBUG", "0")),
+    # Restrict VLLM_ASCEND_FLASH_ATTN_DEBUG to the listed attention layers,
+    # matched by the integers embedded in the layer name ("model.layers.3.attn"
+    # -> 3). Default "all"; otherwise comma-separated nonnegative integers.
+    "VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS": lambda: os.getenv("VLLM_ASCEND_FLASH_ATTN_DEBUG_LAYERS", "all"),
+    # Cap on the elements printed per tensor by VLLM_ASCEND_FLASH_ATTN_DEBUG.
+    # Default 64; 0 omits values entirely and keeps shapes only.
+    "VLLM_ASCEND_FLASH_ATTN_DEBUG_MAX_VALUES": lambda: int(os.getenv("VLLM_ASCEND_FLASH_ATTN_DEBUG_MAX_VALUES", "64")),
+    # Also append VLLM_ASCEND_FLASH_ATTN_DEBUG records as JSON lines to this
+    # file, which survives the interleaved stdout of a serving log. Default
+    # unset (console only). Debug aid; not sensitive.
+    "VLLM_ASCEND_FLASH_ATTN_DEBUG_FILE": lambda: os.getenv("VLLM_ASCEND_FLASH_ATTN_DEBUG_FILE", ""),
 }
 
 # end-env-vars-definition
