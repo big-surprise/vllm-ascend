@@ -69,6 +69,10 @@ FLASH_ATTN_LAYOUT_PA_BBND = "PA_BBND"
 # non-quantized interface (QK and V head dims must match here).
 FLASH_ATTN_SUPPORTED_HEAD_DIMS = (64, 72, 128, 256)
 
+# cache.get() sentinel for "not derived yet" -- distinct from None, which is
+# itself a valid attn_mask value on the NO_MASK path.
+_MASK_NOT_COMPUTED = object()
+
 
 def _copy_flash_lengths(
     query_starts: torch.Tensor,
@@ -327,7 +331,9 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
     def _flash_attn_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         # The model runner can build separate AscendMetadata objects for
         # different KV-cache groups in the same forward. Keep the plan in the
-        # forward context so those groups share one device-side preparation.
+        # forward context so those groups share one device-side preparation;
+        # falls back to the metadata's own field when no context is active
+        # (hand-built metadata in tests, or eager paths outside a forward).
         if is_forward_context_available():
             return get_forward_context().additional_kwargs.setdefault("_ascend_flash_attn_step_cache", {})
         cache = getattr(attn_metadata, "flash_attn_metadata_cache", None)
@@ -389,14 +395,68 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
             cache[lengths_key] = lengths
         return lengths
 
+    def _flash_attn_step_scalars(self, attn_metadata: AscendMetadata) -> tuple[int, int]:
+        """Return (max_seqlen_q, mask_mode), derived once per metadata.
+
+        The builder precomputes ``flash_attn_max_seqlen_q`` (the graph bucket
+        bound under FULL capture, the true row maximum otherwise); only
+        metadata built outside this builder falls back to ``max_query_len``.
+        ``max_query_len`` is None on decode steps (every request contributes
+        one row), so the fallback is 1, not the batch token total: the larger
+        value would mislabel decode as prefill and force the CAUSAL kernel.
+
+        NO_MASK is safe only when the bound is one row per request, where
+        seqused_kv alone bounds each KV range; MTP verify steps
+        (Q_S = 1 + num_spec) keep CAUSAL.
+        """
+        cache = self._flash_attn_step_cache(attn_metadata)
+        scalars_key = ("scalars", id(attn_metadata))
+        scalars = cache.get(scalars_key)
+        if scalars is None:
+            max_seqlen_q = getattr(attn_metadata, "flash_attn_max_seqlen_q", None)
+            if max_seqlen_q is None:
+                max_seqlen_q = attn_metadata.max_query_len if attn_metadata.max_query_len is not None else 1
+            mask_mode = FLASH_ATTN_MASK_MODE_NO_MASK if max_seqlen_q == 1 else FLASH_ATTN_MASK_MODE_CAUSAL
+            scalars = cache[scalars_key] = (max_seqlen_q, mask_mode)
+        return scalars
+
     def _flash_attn_int8_mask(self, attn_metadata: AscendMetadata) -> torch.Tensor | None:
-        """flash_attn's attn_mask is INT8; the shared builder already hands
-        out an int8 causal mask, so only convert other sources."""
-        if attn_metadata.attn_mask is None:
+        """flash_attn's attn_mask is INT8, derived once per step.
+
+        The shared builder already hands out an int8 causal mask, so the
+        common case is an identity; a non-int8 source is converted once here
+        and every layer then consumes the same tensor. The cache key carries
+        the source tensor identity so the cross-group forward-context cache
+        cannot hand one group's mask to another.
+        """
+        cache = self._flash_attn_step_cache(attn_metadata)
+        mask_key = ("attn_mask", id(attn_metadata.attn_mask))
+        mask = cache.get(mask_key, _MASK_NOT_COMPUTED)
+        if mask is _MASK_NOT_COMPUTED:
+            mask = cache[mask_key] = self._convert_int8_mask(attn_metadata.attn_mask)
+        return mask
+
+    @staticmethod
+    def _convert_int8_mask(mask: torch.Tensor | None) -> torch.Tensor | None:
+        if mask is None:
             return None
-        if attn_metadata.attn_mask.dtype == torch.int8:
-            return attn_metadata.attn_mask
-        return attn_metadata.attn_mask.to(torch.int8)
+        return mask if mask.dtype == torch.int8 else mask.to(torch.int8)
+
+    def _flash_attn_block_table(self, attn_metadata: AscendMetadata) -> torch.Tensor:
+        """Return this step's block table sliced to num_reqs, derived once.
+
+        block_tables is a persistent max_num_reqs-row buffer; slicing to the
+        exact request count keeps its row count B aligned with cu_seqlens_q's
+        length B + 1 (the op treats block_table's row count as B and does not
+        validate the alignment, so a stale tail would feed bogus block ids).
+        The slice is a view, so sharing it by identity across layers is safe.
+        """
+        cache = self._flash_attn_step_cache(attn_metadata)
+        block_table_key = ("block_table", id(attn_metadata.block_tables), attn_metadata.num_reqs)
+        block_table = cache.get(block_table_key)
+        if block_table is None:
+            block_table = cache[block_table_key] = attn_metadata.block_tables[: attn_metadata.num_reqs]
+        return block_table
 
     def _get_flash_attn_metadata(
         self,
@@ -486,15 +546,10 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
                 "flash_attn backend requires the GPU-side length sources "
                 "(query_start_loc_gpu / seq_lens_gpu) on AscendMetadata."
             )
-        # The builder includes padding requests and uses the graph bucket as
-        # a replay-safe upper bound in FULL mode. The fallback serves tests
-        # and metadata built outside this builder.
-        max_seqlen_q = getattr(attn_metadata, "flash_attn_max_seqlen_q", None)
-        if max_seqlen_q is None:
-            max_seqlen_q = attn_metadata.max_query_len if attn_metadata.max_query_len is not None else 1
-
-        # NO_MASK is safe only when the bound is one row per request.
-        mask_mode = FLASH_ATTN_MASK_MODE_NO_MASK if max_seqlen_q == 1 else FLASH_ATTN_MASK_MODE_CAUSAL
+        # Derived once per step and shared by every full-attention layer; the
+        # builder supplies flash_attn_max_seqlen_q, else it falls back to
+        # max_query_len (1 on decode).
+        max_seqlen_q, mask_mode = self._flash_attn_step_scalars(attn_metadata)
 
         fa_metadata = getattr(attn_metadata, "flash_attn_async_plan", None)
         if fa_metadata is None:
@@ -512,12 +567,9 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
             seqused_kv = attn_metadata.flash_attn_async_kv
 
         attention_op = self._flash_attn_op
-        # block_tables is a persistent buffer with max_num_reqs rows; slice it
-        # to the exact request count so its row count B matches cu_seqlens_q's
-        # length B + 1 (the flash_attn op treats block_table's row count as B
-        # and does not validate the alignment, so a stale tail would feed bogus
-        # block ids for the padding rows).
-        block_table = attn_metadata.block_tables[: attn_metadata.num_reqs]
+        # Sliced to num_reqs once per step so block_table's row count B stays
+        # aligned with cu_seqlens_q's length B + 1.
+        block_table = self._flash_attn_block_table(attn_metadata)
         # The doc forbids attn_mask under NO_MASK and requires the fixed
         # 2048x2048 lower-triangular int8 mask under CAUSAL, so the two
         # travel together.

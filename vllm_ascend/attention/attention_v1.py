@@ -236,6 +236,14 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+
+    # Per-step scratch for non-quantized CANN flash_attn layers, used when the
+    # impl falls back to metadata-scoped sharing (no forward context, e.g.
+    # hand-built metadata in tests). The forward-context cache is preferred so
+    # several KV-cache groups in one forward can still share the plan; this
+    # field keeps that fast path working with a typed, declared home instead of
+    # an ad-hoc getattr/setattr attribute.
+    flash_attn_metadata_cache: dict = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
 
 
