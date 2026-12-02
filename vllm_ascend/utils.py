@@ -1205,6 +1205,17 @@ def has_rope(vllm_config: VllmConfig):
     return _HAS_ROPE
 
 
+def weight_prefetch_sync_before_matmul() -> bool:
+    """Whether additional_config requests a Mix barrier at prefetch consumers."""
+    config = get_ascend_config().weight_prefetch_config
+    return bool(config.enabled and config.sync_before_matmul)
+
+
+def super_kernel_debug_options() -> dict[str, int]:
+    """Use targeted Mix barriers instead of graph-wide synchronization when selected."""
+    return {} if weight_prefetch_sync_before_matmul() else {"debug_sync_all": 1}
+
+
 @contextmanager
 def super_kernel_scope(scope: str, enabled: bool):
     if not enabled:

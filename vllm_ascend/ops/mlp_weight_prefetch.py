@@ -16,7 +16,13 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
 from vllm_ascend.ops.weight_prefetch import MAX_PREFETCH_WEIGHT_SIZE, layer_idx_from_prefix, layers_of_model_instance
-from vllm_ascend.utils import enable_custom_op, get_weight_prefetch_method, npu_stream_switch, prefetch_stream
+from vllm_ascend.utils import (
+    enable_custom_op,
+    get_weight_prefetch_method,
+    npu_stream_switch,
+    prefetch_stream,
+    weight_prefetch_sync_before_matmul,
+)
 
 MLP_PREFETCH_TOKEN_THRESHOLD = 500
 # This tree has no allreduce_rmsnorm_fusion_pass module; only the constant
@@ -209,9 +215,14 @@ def _start_prefetch(weight: torch.Tensor, dependency: torch.Tensor, ratio: float
     return stream
 
 
-def _finish_prefetch(stream):
-    if stream is not None:
-        torch_npu.npu.current_stream().wait_stream(stream)
+def _finish_prefetch(stream, matmul_input: torch.Tensor | None = None):
+    if stream is None:
+        return
+    torch_npu.npu.current_stream().wait_stream(stream)
+    if matmul_input is not None and weight_prefetch_sync_before_matmul():
+        from vllm_ascend.ops.sync_all_boundary import sync_all_boundary_before_matmul
+
+        sync_all_boundary_before_matmul(matmul_input)
 
 
 def prefetch_gemma_rms_norm(
@@ -246,7 +257,7 @@ def prefetch_gemma_rms_norm(
         output, _, residual_out = torch.ops._C_ascend.npu_add_rms_norm_bias(x, residual, scale, None, epsilon)
     else:
         output, _, residual_out = torch_npu.npu_add_rms_norm(x, residual, scale, epsilon)
-    _finish_prefetch(stream)
+    _finish_prefetch(stream, output)
     return output, residual_out
 
 
@@ -267,7 +278,7 @@ def _prefetch_gemma_rms_norm_fake(
 def prefetch_swiglu(x: torch.Tensor, weight: torch.Tensor, ratio: float) -> torch.Tensor:
     stream = _start_prefetch(weight, x, ratio)
     output = torch_npu.npu_swiglu(x)
-    _finish_prefetch(stream)
+    _finish_prefetch(stream, output)
     return output
 
 
@@ -284,7 +295,7 @@ def attention_gate_with_prefetch(
     """
     output = attn_output * torch.sigmoid(gate)
     if _prefetch_size(weight, ratio) > 0 and 0 < attn_output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
-        _finish_prefetch(prefetch_stream())
+        _finish_prefetch(prefetch_stream(), output)
     return output
 
 
@@ -320,7 +331,7 @@ def prefetch_gated_norm(
         and weight.numel() * weight.element_size() * ratio >= 1
         and 0 < num_tokens < MLP_PREFETCH_TOKEN_THRESHOLD
     ):
-        _finish_prefetch(prefetch_stream())
+        _finish_prefetch(prefetch_stream(), out)
     return out
 
 
