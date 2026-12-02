@@ -332,8 +332,12 @@ def ascend_gdn_core_with_projection(
     layer = get_forward_context().no_compile_layers[layer_name]
     qkv_dim = (2 * layer.key_dim + layer.value_dim) // layer.tp_size
     z_dim = layer.value_dim // layer.tp_size
+    if ("." + layer_name).endswith(".layers.1.linear_attn") and torch.npu.is_current_stream_capturing():
+        torch.npu.super_kernel_scope_end("gdn_out_to_next_input")
     qkv, z, b, a = split_gdn_projection(qkvz, ba, qkv_dim, z_dim, layer.head_v_dim)
     ascend_gdn_core_with_norm(qkv, z, b, a, output, layer_name)
+    if ("." + layer_name).endswith(".layers.0.linear_attn") and torch.npu.is_current_stream_capturing():
+        torch.npu.super_kernel_scope_begin("gdn_out_to_next_input")
 
 
 def _ascend_gdn_core_with_projection_fake(
