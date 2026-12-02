@@ -732,8 +732,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # stream after its computation, immediately before the weight reader.
         prefetch_method = get_weight_prefetch_method()
         out_proj_ratio = (
-            float(prefetch_method.attn.prefetch_ratio.get("o", 0))
-            if prefetch_method is not None and prefetch_method.attn.enable
+            prefetch_method.get_attn_prefetch_ratio("linear_attention", "o")
+            if prefetch_method is not None
             else 0.0
         )
         if out_proj_ratio > 0:
@@ -773,7 +773,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         from vllm_ascend.ops.mlp_weight_prefetch import _start_prefetch
 
         method = get_weight_prefetch_method()
-        ratio = float(method.attn.prefetch_ratio.get("o", 0)) if method is not None and method.attn.enable else 0.0
+        ratio = method.get_attn_prefetch_ratio("linear_attention", "o") if method is not None else 0.0
         if ratio > 0:
             _start_prefetch(self.out_proj.weight, mixed_qkv, ratio, num_tokens=mixed_qkv.shape[0])
 

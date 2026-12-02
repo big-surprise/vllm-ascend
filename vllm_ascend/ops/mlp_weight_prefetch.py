@@ -14,6 +14,7 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ops.attention_gate import sigmoid_mul
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
 from vllm_ascend.ops.weight_prefetch import MAX_PREFETCH_WEIGHT_SIZE, layer_idx_from_prefix, layers_of_model_instance
 from vllm_ascend.utils import enable_custom_op, get_weight_prefetch_method, npu_stream_switch, prefetch_stream
@@ -85,7 +86,7 @@ def _next_layer_input_proj_target(prefix):
     method = get_weight_prefetch_method()
     if method is None or not method.is_qwen_dense:
         return None
-    if not method.attn.enable or not prefix.endswith(".mlp.down_proj"):
+    if not prefix.endswith(".mlp.down_proj"):
         return None
     idx = layer_idx_from_prefix(prefix)
     layers = layers_of_model_instance(_EXTRA_CTX.model_instance)
@@ -116,7 +117,9 @@ def _next_layer_input_proj_target(prefix):
     down = getattr(getattr(layers[idx], "mlp", None), "down_proj", None)
     if not _uses_all_reduce_prefetch(down):
         return None
-    return weight, float(method.attn.prefetch_ratio.get("qkv", 0))
+    attention_type = "linear_attention" if getattr(nxt, "linear_attn", None) is not None else "full_attention"
+    ratio = method.get_attn_prefetch_ratio(attention_type, "qkv")
+    return (weight, ratio) if ratio > 0 else None
 
 
 def _all_reduce_prefetch_target(prefix):
@@ -134,7 +137,8 @@ def attention_all_reduce_with_prefetch(output, prefix):
     target = _all_reduce_prefetch_target(prefix)
     if target is None:
         return tensor_model_parallel_all_reduce(output)
-    return all_reduce_with_weight_prefetch(output, target[0], target[1], prefix.endswith(".mlp.down_proj"))
+    reduce_first = prefix.endswith(".mlp.down_proj")
+    return all_reduce_with_weight_prefetch(output, target[0], target[1], reduce_first)
 
 
 def all_reduce_with_weight_prefetch(
@@ -174,7 +178,10 @@ def _all_reduce_with_weight_prefetch_fake(
 
 
 def _prefetch_size(weight: torch.Tensor, ratio: float) -> int:
-    return min(int(weight.numel() * weight.element_size() * ratio), MAX_PREFETCH_WEIGHT_SIZE)
+    method = get_weight_prefetch_method()
+    cap = (method.max_prefetch_bytes if method is not None else None) or MAX_PREFETCH_WEIGHT_SIZE
+    weight_bytes = weight.numel() * weight.element_size()
+    return min(int(weight_bytes * ratio), weight_bytes, cap)
 
 
 def _start_prefetch(weight: torch.Tensor, dependency: torch.Tensor, ratio: float, num_tokens: int | None = None):
@@ -245,7 +252,7 @@ def prefetch_swiglu(x: torch.Tensor, weight: torch.Tensor, ratio: float) -> torc
 
 
 def attention_gate_with_prefetch(
-    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float
+    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float, fuse_gate: bool = False
 ) -> torch.Tensor:
     """Apply full_attention's output gate, then join o_proj's prefetch.
 
@@ -255,14 +262,14 @@ def attention_gate_with_prefetch(
     linear_attn's out_proj. Returning the real gated result keeps the fence in
     the compiled graph. The guard must match the issue site's.
     """
-    output = attn_output * torch.sigmoid(gate)
+    output = sigmoid_mul(attn_output, gate) if fuse_gate else attn_output * torch.sigmoid(gate)
     if _prefetch_size(weight, ratio) > 0 and 0 < attn_output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
         _finish_prefetch(prefetch_stream())
     return output
 
 
 def _attention_gate_with_prefetch_fake(
-    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float
+    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float, fuse_gate: bool = False
 ) -> torch.Tensor:
     return torch.empty_like(attn_output)
 

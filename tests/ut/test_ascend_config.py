@@ -47,6 +47,7 @@ from vllm_ascend.ascend_config import (
     SchedulerConfig,
     ShortRequestFirstConfig,
     SparseKVOffloadConfig,
+    WeightPrefetchConfig,
     clear_ascend_config,
     get_ascend_config,
     init_ascend_config,
@@ -84,6 +85,18 @@ def test_config_modules_do_not_load_vllm_config():
         "assert 'vllm.config' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+class TestWeightPrefetchConfig(TestBase):
+    def test_prefetch_cap_converts_mib_to_bytes(self):
+        self.assertIsNone(WeightPrefetchConfig({}).max_prefetch_bytes)
+        config = WeightPrefetchConfig({"max_prefetch_MiB": 48})
+        self.assertEqual(config.max_prefetch_bytes, 48 * 1024**2)
+
+    def test_prefetch_cap_requires_positive_integer(self):
+        for value in (0, -1, True, 48.5, "48", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "max_prefetch_MiB"):
+                WeightPrefetchConfig({"max_prefetch_MiB": value})
 
 
 class TestRlConfig(TestBase):

@@ -1647,7 +1647,13 @@ class XliteGraphConfig:
             )
 
 class WeightPrefetchConfig:
-    """Configuration Object for weight_prefetch_config from additional_config"""
+    """Weight prefetch settings from additional_config.
+
+    ``prefetch_ratio.full_attn`` and ``prefetch_ratio.linear_attn`` may
+    override qkv/o independently; omitted projections inherit ``attn``.
+    ``max_prefetch_MiB`` caps each weight prefetch request. If omitted,
+    each path keeps its original limit, including 22 MiB for dense Qwen.
+    """
 
     prefetch_ratio: dict = {
         "attn": {"qkv": 1.0, "o": 1.0},
@@ -1658,6 +1664,13 @@ class WeightPrefetchConfig:
     def __init__(self, weight_prefetch_config: dict):
         self.enabled = weight_prefetch_config.get("enabled", False)
         self.prefetch_ratio = weight_prefetch_config.get("prefetch_ratio", self.prefetch_ratio)
+        self.max_prefetch_bytes: int | None = None
+        if "max_prefetch_MiB" in weight_prefetch_config:
+            max_prefetch_mib = weight_prefetch_config["max_prefetch_MiB"]
+            if type(max_prefetch_mib) is not int or max_prefetch_mib <= 0:
+                raise ValueError("weight_prefetch_config.max_prefetch_MiB must be a positive integer")
+            self.max_prefetch_bytes = max_prefetch_mib * 1024 * 1024
+
 
 @config
 class ProfilingChunkConfig:

@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.ops import mlp_weight_prefetch as prefetch
+from vllm_ascend.ops import weight_prefetch
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 
 
@@ -15,7 +16,7 @@ from vllm_ascend.ops.linear import AscendRowParallelLinear
 def test_prefetch_gemma_accepts_raw_or_effective_scale(monkeypatch, effective):
     from unittest.mock import Mock
 
-    monkeypatch.setattr(prefetch, "_start_prefetch", lambda *args: None)
+    monkeypatch.setattr(prefetch, "_start_prefetch", lambda *args, **kwargs: None)
     monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
     kernel = Mock(side_effect=lambda x, r, w, eps: (x, None, r))
     monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", kernel)
@@ -86,6 +87,26 @@ def test_ratio_and_byte_cap(prefetch_runtime, monkeypatch, ratio):
         assert requests[0][2] == min(int(weight.numel() * weight.element_size() * ratio), 64)
 
 
+@pytest.mark.parametrize("reduce_first", [False, True])
+def test_configured_cap_applies_to_both_reduction_prefetch_paths(prefetch_runtime, monkeypatch, reduce_first):
+    _, requests = prefetch_runtime
+    monkeypatch.setattr(prefetch, "MAX_PREFETCH_WEIGHT_SIZE", 64)
+    method = SimpleNamespace(max_prefetch_bytes=96)
+    monkeypatch.setattr(prefetch, "get_weight_prefetch_method", lambda: method)
+    x, weight = torch.randn(1, 8), torch.empty(4, 8)
+    torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first)
+    assert requests[0][2] == 96
+
+
+@pytest.mark.parametrize("cap, expected", [(None, 128), (96, 96)])
+def test_configured_cap_applies_to_generic_prefetch(prefetch_runtime, monkeypatch, cap, expected):
+    _, requests = prefetch_runtime
+    method = SimpleNamespace(max_prefetch_bytes=cap)
+    monkeypatch.setattr(weight_prefetch, "get_weight_prefetch_method", lambda: method)
+    weight_prefetch.maybe_npu_prefetch(torch.empty(4, 8), torch.empty(1, 8))
+    assert requests[0][2] == expected
+
+
 def row_projection(prefix, **kwargs):
     layer = AscendRowParallelLinear.__new__(AscendRowParallelLinear)
     torch.nn.Module.__init__(layer)
@@ -114,7 +135,11 @@ def decoder_layers(monkeypatch):
         is_qwen_dense=True,
         use_qwen_dense_mlp_prefetch=True,
         mlp=SimpleNamespace(prefetch_ratio={"gate_up": 1.0}),
-        attn=SimpleNamespace(enable=True, prefetch_ratio={"qkv": 1.0}),
+        max_prefetch_bytes=None,
+        get_attn_prefetch_ratio=lambda attention_type, projection: {
+            ("linear_attention", "qkv"): 0.25,
+            ("full_attention", "qkv"): 0.75,
+        }[attention_type, projection],
     )
     monkeypatch.setattr(prefetch, "get_weight_prefetch_method", lambda: method)
     monkeypatch.setattr(prefetch, "_EXTRA_CTX", SimpleNamespace(model_instance=object()))
@@ -146,7 +171,9 @@ def test_next_qkv_supports_split_fused_and_full_attention(decoder_layers, projec
     attn = SimpleNamespace(**{projection_name: SimpleNamespace(weight=weight)})
     decoder_layers[1] = SimpleNamespace(**{("self_attn" if projection_name == "qkv_proj" else "linear_attn"): attn})
     prefix = decoder_layers[0].mlp.down_proj.prefix
-    assert prefetch._next_layer_input_proj_target(prefix)[0] is weight
+    target_weight, ratio = prefetch._next_layer_input_proj_target(prefix)
+    assert target_weight is weight
+    assert ratio == (0.75 if projection_name == "qkv_proj" else 0.25)
     assert prefetch._next_layer_input_proj_target(prefix.replace("layers.0", "layers.1")) is None
 
 
