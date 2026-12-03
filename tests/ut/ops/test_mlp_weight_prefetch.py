@@ -30,6 +30,7 @@ def test_prefetch_gemma_accepts_raw_or_effective_scale(monkeypatch, effective):
 @pytest.fixture
 def prefetch_runtime(monkeypatch):
     """Exercise the real custom-op body with CPU tensors and recorded fences."""
+    monkeypatch.setattr(prefetch, "weight_prefetch_sync_before_matmul", lambda: False)
     events = []
     requests = []
     compute = SimpleNamespace(wait_stream=lambda stream: events.append("join"))
@@ -72,6 +73,54 @@ def test_runtime_token_gate_and_fence_order(prefetch_runtime, tokens, reduce_fir
         assert requests[0][1] is (None if reduce_first else x)
     else:
         assert events == ["reduce"]
+        assert not requests
+
+
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
+    events, requests = prefetch_runtime
+    weight = torch.empty(16, 8)
+    monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda prefix: (weight, ratio, None))
+    monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
+
+    def add_rms_norm(x, residual, scale, epsilon):
+        events.append("norm")
+        return x, None, residual
+
+    monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", add_rms_norm)
+    x = torch.randn(1, 8)
+    reduced = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, ratio, False, True)
+    prefetch.prefetch_gemma_rms_norm(
+        reduced, x, torch.ones(8), weight, 1e-6, ratio, "model.layers.0.self_attn.o_proj"
+    )
+    if ratio:
+        assert events == ["fork", "prefetch", "reduce", "norm", "join"]
+        assert len(requests) == 1
+    else:
+        assert events == ["reduce", "norm"]
+        assert not requests
+
+
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+def test_next_qkv_prefetch_joins_after_input_norm(prefetch_runtime, monkeypatch, ratio):
+    events, requests = prefetch_runtime
+    weight = torch.empty(16, 8)
+    monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
+
+    def add_rms_norm(x, residual, scale, epsilon):
+        events.append("norm")
+        return x, None, residual
+
+    monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", add_rms_norm)
+    x = torch.randn(1, 8)
+    reduced = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, ratio, True, True)
+    prefetch.prefetch_gemma_rms_norm(reduced, x, torch.ones(8), weight, 1e-6, ratio, "", True, True)
+    if ratio:
+        assert events == ["fork", "reduce", "prefetch", "norm", "join"]
+        assert len(requests) == 1
+        assert requests[0][1] is None
+    else:
+        assert events == ["reduce", "norm"]
         assert not requests
 
 
@@ -169,11 +218,16 @@ def test_unsupported_row_path_keeps_norm_fallback(decoder_layers, name, value):
 def test_next_qkv_supports_split_fused_and_full_attention(decoder_layers, projection_name):
     weight = torch.empty(4, 8)
     attn = SimpleNamespace(**{projection_name: SimpleNamespace(weight=weight)})
-    decoder_layers[1] = SimpleNamespace(**{("self_attn" if projection_name == "qkv_proj" else "linear_attn"): attn})
+    decoder_layers[1] = SimpleNamespace(
+        **{("self_attn" if projection_name == "qkv_proj" else "linear_attn"): attn},
+        mlp=SimpleNamespace(down_proj=row_projection("language_model.model.layers.1.mlp.down_proj")),
+    )
     prefix = decoder_layers[0].mlp.down_proj.prefix
     target_weight, ratio = prefetch._next_layer_input_proj_target(prefix)
     assert target_weight is weight
     assert ratio == (0.75 if projection_name == "qkv_proj" else 0.25)
+    assert prefetch.input_norm_qkv_prefetch_target(decoder_layers[1])[0] is weight
+    assert prefetch.input_norm_qkv_prefetch_target(decoder_layers[0]) is None
     assert prefetch._next_layer_input_proj_target(prefix.replace("layers.0", "layers.1")) is None
 
 
@@ -205,7 +259,7 @@ def test_row_forward_retains_prefetch_after_large_shape_trace(prefetch_runtime, 
     layer.quant_method = SimpleNamespace(apply=lambda module, x, bias: x * 3)
     weight = torch.empty(16, 8)
     packed = torch.empty(1, 16, 8)
-    monkeypatch.setattr(prefetch, "_all_reduce_prefetch_target", lambda prefix: (weight, 1.0, False, packed))
+    monkeypatch.setattr(prefetch, "_all_reduce_prefetch_target", lambda prefix: (weight, 1.0, False, True, packed))
     graphs = []
 
     def backend(gm, inputs):
@@ -258,7 +312,7 @@ def test_dynamic_export_preserves_decode_prefetch(prefetch_runtime):
 def test_gate_prefetch_tracks_runtime_weight(
     prefetch_runtime, decoder_layers, monkeypatch, tokens, use_packed, row_issue
 ):
-    _, requests = prefetch_runtime
+    events, requests = prefetch_runtime
     layer = decoder_layers[0]
     mlp = layer.mlp
     packed = torch.empty(1, 16, 8)
@@ -270,18 +324,155 @@ def test_gate_prefetch_tracks_runtime_weight(
     if row_issue:
         target = prefetch._all_reduce_prefetch_target(projection.prefix)
         torch.ops.vllm.all_reduce_with_weight_prefetch(x, *target)
-    else:
-        monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
-        monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", lambda *args: (x, None, x), raising=False)
-        prefetch.prefetch_gemma_rms_norm(
-            x,
-            x,
-            torch.ones(8),
-            mlp.gate_up_proj.weight,
-            1e-6,
-            1.0,
-            projection.prefix,
-            packed_gate=prefetch.packed_swiglu_gate_weight(mlp),
-        )
+        assert events == ["fork", "prefetch", "reduce"]
+    monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
+    monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", lambda *args: (x, None, x), raising=False)
+    prefetch.prefetch_gemma_rms_norm(
+        x,
+        x,
+        torch.ones(8),
+        mlp.gate_up_proj.weight,
+        1e-6,
+        1.0,
+        projection.prefix,
+        packed_gate=prefetch.packed_swiglu_gate_weight(mlp),
+    )
+    assert events.count("join") == 1 and events[-1] == "join"
     assert len(requests) == 1
     assert requests[0][0] is (packed if use_packed else mlp.gate_up_proj.weight)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+@pytest.mark.parametrize("join_existing", [False, True])
+def test_mix_barrier_follows_norm_and_prefetch_join(
+    prefetch_runtime, monkeypatch, enabled, ratio, join_existing
+):
+    from vllm_ascend.ops import sync_all_boundary
+
+    events, _ = prefetch_runtime
+    monkeypatch.setattr(prefetch, "weight_prefetch_sync_before_matmul", lambda: enabled)
+    monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
+    monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda _: None)
+    x = torch.randn(1, 8)
+    residual = torch.randn_like(x)
+    output = x + residual
+
+    def norm(*args):
+        events.append("norm")
+        return output, None, residual
+
+    def barrier(actual):
+        assert actual is output
+        events.append("mix_barrier")
+
+    monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", norm)
+    monkeypatch.setattr(sync_all_boundary, "sync_all_boundary_before_matmul", barrier)
+    actual, residual_out = prefetch.prefetch_gemma_rms_norm(
+        x, residual, torch.ones(8), torch.empty(16, 8), 1e-6,
+        ratio, "", True, join_existing
+    )
+    assert actual is output and residual_out is residual
+    if ratio == 0:
+        assert events == ["norm"]
+    else:
+        prefix = [] if join_existing else ["fork", "prefetch"]
+        suffix = ["mix_barrier"] if enabled else []
+        assert events == [*prefix, "norm", "join", *suffix]
+
+
+@pytest.mark.parametrize("kind", ["down", "attention_o", "gdn_o"])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+@pytest.mark.parametrize("tokens", [1, 500])
+def test_other_matmul_barriers_follow_prefetch_join(
+    prefetch_runtime, monkeypatch, kind, enabled, ratio, tokens
+):
+    from vllm_ascend.ops import sync_all_boundary
+    from vllm_ascend.ops.layernorm import LayerNormFn
+
+    events, _ = prefetch_runtime
+    monkeypatch.setattr(prefetch, "weight_prefetch_sync_before_matmul", lambda: enabled)
+    monkeypatch.setattr(
+        sync_all_boundary, "sync_all_boundary_before_matmul",
+        lambda output: events.append("mix_barrier"),
+    )
+    x = torch.randn(tokens, 8)
+    weight = torch.empty(16, 8)
+    if kind == "down":
+        def swiglu(value):
+            events.append("swiglu")
+            return value[:, :4]
+        monkeypatch.setattr(prefetch.torch_npu, "npu_swiglu", swiglu)
+        prefetch.prefetch_swiglu(x, weight, ratio)
+        prefix = ["fork", "prefetch", "swiglu"] if ratio and tokens < 500 else ["swiglu"]
+    elif kind == "attention_o":
+        prefetch.attention_gate_with_prefetch(x, x, weight, ratio)
+        prefix = []
+    else:
+        def norm(*args):
+            events.append("gated_norm")
+            return x
+        monkeypatch.setattr(LayerNormFn, "apply", norm)
+        prefetch.prefetch_gated_norm(x, x, torch.ones(8), weight, 1e-6, -1, True, ratio, tokens)
+        prefix = ["gated_norm"]
+    suffix = (["join"] + (["mix_barrier"] if enabled else [])) if ratio and tokens < 500 else []
+    assert events == prefix + suffix
+
+
+@pytest.mark.parametrize("enabled,sync,expected", [
+    (True, True, True), (True, False, False), (False, True, False), (False, False, False),
+])
+def test_additional_config_controls_boundary_and_global_sync(monkeypatch, enabled, sync, expected):
+    from vllm_ascend import utils
+    from vllm_ascend.ascend_config import WeightPrefetchConfig
+
+    config = WeightPrefetchConfig({"enabled": enabled, "sync_before_matmul": sync})
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: SimpleNamespace(weight_prefetch_config=config))
+    assert utils.weight_prefetch_sync_before_matmul() is expected
+    assert utils.super_kernel_debug_options() == ({} if expected else {"debug_sync_all": 1})
+
+
+def test_sync_before_matmul_default_and_invalid_config():
+    from vllm_ascend.ascend_config import WeightPrefetchConfig
+
+    assert WeightPrefetchConfig({"enabled": True}).sync_before_matmul is False
+    with pytest.raises(ValueError, match="weight_prefetch_config.sync_before_matmul"):
+        WeightPrefetchConfig({"sync_before_matmul": "invalid"})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+def test_mega_gdn_fused_norm_joins_and_syncs_before_o(
+    prefetch_runtime, monkeypatch, enabled, ratio
+):
+    from vllm_ascend.ops import mega_gdn_decode, sync_all_boundary
+
+    events, _ = prefetch_runtime
+    monkeypatch.setattr(prefetch, "weight_prefetch_sync_before_matmul", lambda: enabled)
+    output = torch.empty(1, 8)
+    qkv = torch.empty(1, 8)
+
+    def core(*args, **kwargs):
+        events.append("mega_gdn")
+        return True
+
+    layer = SimpleNamespace(_forward_core=core, out_proj=SimpleNamespace(weight=torch.empty(16, 8)))
+    monkeypatch.setattr(
+        mega_gdn_decode, "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"layer": layer}),
+    )
+    monkeypatch.setattr(
+        mega_gdn_decode, "get_weight_prefetch_method",
+        lambda: SimpleNamespace(get_attn_prefetch_ratio=lambda attention, projection: ratio),
+    )
+    import vllm_ascend.utils as utils
+    monkeypatch.setattr(utils, "prefetch_stream", prefetch.prefetch_stream)
+
+    def barrier(actual):
+        assert actual is output
+        events.append("mix_barrier")
+    monkeypatch.setattr(sync_all_boundary, "sync_all_boundary_before_matmul", barrier)
+    mega_gdn_decode.ascend_gdn_core_with_norm(qkv, qkv, qkv, qkv, output, "layer")
+    suffix = (["join"] + (["mix_barrier"] if enabled else [])) if ratio else []
+    assert events == ["mega_gdn", *suffix]

@@ -17,7 +17,7 @@ from vllm_ascend.compilation.acl_graph import (
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
+from vllm_ascend.utils import super_kernel_debug_options, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
@@ -199,12 +199,14 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
     try:
-        with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
+        with torch.npu.graph(*args, **kwargs):
             yield
         if enable_super_kernel and graph is not None:
             graph.super_kernel_optimize(
                 optimize_options={
+                    "aggressive_opt_strategies": {"task_breaker_bypass": 1},
                 },
+                debug_options=super_kernel_debug_options(),
             )
             logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
     finally:

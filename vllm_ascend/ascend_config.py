@@ -1656,6 +1656,11 @@ class WeightPrefetchConfig:
     override qkv/o independently; omitted projections inherit ``attn``.
     ``max_prefetch_MiB`` caps each weight prefetch request. If omitted,
     each path keeps its original limit, including 22 MiB for dense Qwen.
+
+    sync_before_matmul inserts a full-core Mix barrier after each supported
+    prefetch join and before its MatMul consumer. Default False preserves the
+    existing graph-wide debug synchronization. True requires the
+    SyncAllBoundary OPP and static-kernel/Super Kernel compilation.
     """
 
     prefetch_ratio: dict = {
@@ -1666,6 +1671,10 @@ class WeightPrefetchConfig:
 
     def __init__(self, weight_prefetch_config: dict):
         self.enabled = weight_prefetch_config.get("enabled", False)
+        self.sync_before_matmul = validate_additional_config_bool(
+            weight_prefetch_config.get("sync_before_matmul", False),
+            "additional_config.weight_prefetch_config.sync_before_matmul",
+        )
         self.prefetch_ratio = weight_prefetch_config.get("prefetch_ratio", self.prefetch_ratio)
         self.max_prefetch_bytes: int | None = None
         if "max_prefetch_MiB" in weight_prefetch_config:

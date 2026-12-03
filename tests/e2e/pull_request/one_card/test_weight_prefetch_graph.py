@@ -117,6 +117,60 @@ def test_prefetch_survives_prefill_compile_and_decode_capture(monkeypatch, reduc
     torch._dynamo.reset()
 
 
+@pytest.mark.parametrize("reduce_first", [False, True])
+@torch.inference_mode()
+def test_weight_prefetch_joins_after_norm_in_decode_graph(monkeypatch, reduce_first):
+    """Both gate/up and next-layer QKV joins survive decode graph capture."""
+    monkeypatch.setattr(prefetch, "tensor_model_parallel_all_reduce", lambda x: x + 1)
+    weight = torch.randn(128, 64, device="npu", dtype=torch.bfloat16)
+    scale = torch.ones(64, device="npu", dtype=torch.bfloat16)
+    residual = torch.randn(1, 64, device="npu", dtype=torch.bfloat16)
+    if not reduce_first:
+        monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda prefix: (weight, 1.0))
+    issued = []
+    issue = torch_npu.npu_prefetch
+
+    def record_issue(*args):
+        issued.append(args[2])
+        return issue(*args)
+
+    monkeypatch.setattr(torch_npu, "npu_prefetch", record_issue)
+
+    def forward(x, residual, scale):
+        reduced = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first, True)
+        normalized, _ = torch.ops.vllm.prefetch_gemma_rms_norm(
+            reduced,
+            residual,
+            scale,
+            weight,
+            1e-6,
+            1.0,
+            "" if reduce_first else "model.layers.0.self_attn.o_proj",
+            True,
+            reduce_first,
+        )
+        return torch.nn.functional.linear(normalized, weight)
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True, dynamic=True)
+    x = torch.randn(1, 64, device="npu", dtype=torch.bfloat16)
+    for _ in range(3):
+        compiled(x, residual, scale)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    issued.clear()
+    with torch.npu.graph(graph):
+        actual = compiled(x, residual, scale)
+    assert issued == [weight.numel() * weight.element_size()]
+    for _ in range(3):
+        x.copy_(torch.randn_like(x))
+        graph.replay()
+        torch.npu.synchronize()
+        normed = torch_npu.npu_add_rms_norm(x + 1, residual, scale, 1e-6)[0]
+        torch.testing.assert_close(actual, torch.nn.functional.linear(normed, weight), rtol=0, atol=0)
+    assert len(issued) == 1
+    torch._dynamo.reset()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 @torch.inference_mode()
 def test_v2_model_context_prefetch_compile_capture_replay(monkeypatch, enabled):
@@ -126,6 +180,7 @@ def test_v2_model_context_prefetch_compile_capture_replay(monkeypatch, enabled):
     method = SimpleNamespace(
         is_qwen_dense=True,
         use_qwen_dense_mlp_prefetch=enabled,
+        max_prefetch_bytes=None,
         mlp=SimpleNamespace(prefetch_ratio={"gate_up": 1.0}),
     )
     monkeypatch.setattr(prefetch, "get_weight_prefetch_method", lambda: method)
