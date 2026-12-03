@@ -180,6 +180,7 @@ def test_v2_model_context_prefetch_compile_capture_replay(monkeypatch, enabled):
     method = SimpleNamespace(
         is_qwen_dense=True,
         use_qwen_dense_mlp_prefetch=enabled,
+        max_prefetch_bytes=None,
         mlp=SimpleNamespace(prefetch_ratio={"gate_up": 1.0}),
     )
     monkeypatch.setattr(prefetch, "get_weight_prefetch_method", lambda: method)

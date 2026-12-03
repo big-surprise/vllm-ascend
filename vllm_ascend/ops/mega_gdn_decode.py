@@ -274,7 +274,7 @@ def ascend_gdn_core_with_norm(
     layer = get_forward_context().no_compile_layers[layer_name]
     fused = layer._forward_core(qkv, b, a, output, mega_z=z)
     method = get_weight_prefetch_method()
-    ratio = float(method.attn.prefetch_ratio.get("o", 0)) if method is not None and method.attn.enable else 0.0
+    ratio = method.get_attn_prefetch_ratio("linear_attention", "o") if method is not None else 0.0
     if fused:
         # The usual gated-norm op owns this join; mega already did the norm.
         from vllm_ascend.ops.mlp_weight_prefetch import MLP_PREFETCH_TOKEN_THRESHOLD, _finish_prefetch, _prefetch_size

@@ -152,6 +152,7 @@ def test_v2_legacy_dense_prefetch_uses_local_pp_layer(monkeypatch, v2_context):
     mlp.down_proj = torch.nn.Linear(16, 8, bias=False)
     method = WeightPrefetchMethod.__new__(WeightPrefetchMethod)
     method.mlp = SimpleNamespace(enable=True, prefetch_ratio={"gate_up": 1.0, "down": 1.0})
+    method.max_prefetch_bytes = None
     method.use_qwen_dense_mlp_prefetch = False
     issued = []
     joined = []

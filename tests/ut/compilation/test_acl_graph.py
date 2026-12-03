@@ -402,7 +402,7 @@ class TestACLGraphWrapper(TestBase):
                     mock_utils_torch.npu.super_kernel_scope_begin.assert_called_once_with("full_model")
                     mock_utils_torch.npu.super_kernel_scope_end.assert_called_once_with("full_model")
                     mock_npu_graph.super_kernel_optimize.assert_called_once_with(
-                        optimize_options={"dcci_after_kernel_end": [".*"]},
+                        optimize_options={"aggressive_opt_strategies": {"task_breaker_bypass": 1}},
                     )
                 else:
                     mock_utils_torch.npu.super_kernel_scope_begin.assert_not_called()

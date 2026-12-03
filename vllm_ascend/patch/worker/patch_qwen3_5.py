@@ -43,9 +43,9 @@ from vllm_ascend.ops.gdn import (
     initialize_packed_conv_weight,
 )
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
-from vllm_ascend.ops import attention_gate  # noqa: F401 (registers ascend_sigmoid_mul)
 from vllm_ascend.ops.mlp_weight_prefetch import dense_mlp_with_prefetch, input_norm_qkv_prefetch_target
 from vllm_ascend.ops.shared_quant_proj import project_with_shared_quant
+from vllm_ascend.ops.swiglu_mlp import maybe_fused_dense_mlp
 from vllm_ascend.ops.triton.linearnorm import split_qkv_cache  # noqa: F401 - register cache fusion ops
 from vllm_ascend.patch.worker.patch_qwen3_5_gdn_split import apply_gdn_qkv_split_patch
 from vllm_ascend.utils import enable_dense_sp, get_weight_prefetch_method
@@ -106,8 +106,8 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         # agree. linear_attn gets the same treatment inside gdn.py.
         prefetch_method = get_weight_prefetch_method()
         o_proj_ratio = (
-            float(prefetch_method.attn.prefetch_ratio.get("o", 0))
-            if prefetch_method is not None and prefetch_method.attn.enable
+            prefetch_method.get_attn_prefetch_ratio("full_attention", "o")
+            if prefetch_method is not None
             else 0.0
         )
         # Only the fused-kernel branch below reaches the issue site, and this
@@ -172,16 +172,16 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         attn_output = self.attn(q, k, v)
 
         if self.attn_output_gate:
+            fuse_gate = get_ascend_config().ascend_fusion_config.fusion_ops_sigmoid_mul
             if o_proj_ratio > 0:
                 # Joins the fetch the split op forked before the attention core.
                 attn_output = torch.ops.vllm.attention_gate_with_prefetch(
-                    attn_output, gate, self.o_proj.weight, o_proj_ratio
+                    attn_output, gate, self.o_proj.weight, o_proj_ratio, fuse_gate
                 )
-            elif get_ascend_config().ascend_fusion_config.fusion_ops_sigmoid_mul:
+            elif fuse_gate:
                 attn_output = torch.ops.vllm.ascend_sigmoid_mul(attn_output, gate)
             else:
-                gate = torch.sigmoid(gate)
-                attn_output = attn_output * gate
+                attn_output = attn_output * torch.sigmoid(gate)
 
         out, _ = self.o_proj(attn_output)
         if output is not None:
@@ -300,7 +300,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                     # then reduce its TP partial output back to the local shard.
                     hidden_states = _sequence_parallel_dense_mlp_forward(self.mlp, hidden_states)
             else:
-                hidden_states = self.mlp(hidden_states)
+                fused = maybe_fused_dense_mlp(self.mlp, hidden_states)
+                hidden_states = self.mlp(hidden_states) if fused is None else fused
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:

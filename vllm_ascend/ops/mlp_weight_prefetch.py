@@ -12,11 +12,13 @@ import torch
 import torch_npu
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.utils.torch_utils import direct_register_custom_op
-
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ops.attention_gate import sigmoid_mul
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
 from vllm_ascend.ops.weight_prefetch import MAX_PREFETCH_WEIGHT_SIZE, layer_idx_from_prefix, layers_of_model_instance
 from vllm_ascend.utils import enable_custom_op, get_weight_prefetch_method, npu_stream_switch, prefetch_stream
+
+from vllm_ascend.ops.swiglu_mlp import is_swiglu_mlp_batch, maybe_fused_dense_mlp, packed_swiglu_gate_weight
 
 MLP_PREFETCH_TOKEN_THRESHOLD = 500
 # This tree has no allreduce_rmsnorm_fusion_pass module; only the constant
@@ -65,7 +67,8 @@ def _attention_gate_up_target(prefix):
         or not hasattr(layer.mlp, "gate_up_proj")
     ):
         return None
-    return layer.mlp.gate_up_proj.weight, float(method.mlp.prefetch_ratio.get("gate_up", 0))
+    ratio = float(method.mlp.prefetch_ratio.get("gate_up", 0))
+    return layer.mlp.gate_up_proj.weight, ratio, packed_swiglu_gate_weight(layer.mlp)
 
 
 def _next_layer_input_proj_target(prefix):
@@ -85,7 +88,7 @@ def _next_layer_input_proj_target(prefix):
     method = get_weight_prefetch_method()
     if method is None or not method.is_qwen_dense:
         return None
-    if not method.attn.enable or not prefix.endswith(".mlp.down_proj"):
+    if not prefix.endswith(".mlp.down_proj"):
         return None
     idx = layer_idx_from_prefix(prefix)
     layers = layers_of_model_instance(_EXTRA_CTX.model_instance)
@@ -116,7 +119,9 @@ def _next_layer_input_proj_target(prefix):
     down = getattr(getattr(layers[idx], "mlp", None), "down_proj", None)
     if not _uses_all_reduce_prefetch(down):
         return None
-    return weight, float(method.attn.prefetch_ratio.get("qkv", 0))
+    attention_type = "linear_attention" if getattr(nxt, "linear_attn", None) is not None else "full_attention"
+    ratio = method.get_attn_prefetch_ratio(attention_type, "qkv")
+    return (weight, ratio) if ratio > 0 else None
 
 
 def _all_reduce_prefetch_target(prefix):
@@ -126,7 +131,12 @@ def _all_reduce_prefetch_target(prefix):
       o_proj / out_proj -> this layer's mlp.gate_up_proj
       mlp.down_proj     -> next layer's in_proj_qkvz / qkv_proj
     """
-    return _attention_gate_up_target(prefix) or _next_layer_input_proj_target(prefix)
+    gate = _attention_gate_up_target(prefix)
+    if gate is not None:
+        weight, ratio, packed_gate = gate
+        return weight, ratio, False, True, packed_gate
+    target = _next_layer_input_proj_target(prefix)
+    return (*target, True, True, None) if target is not None else None
 
 
 def input_norm_qkv_prefetch_target(layer):
@@ -142,17 +152,26 @@ def input_norm_qkv_prefetch_target(layer):
     return _next_layer_input_proj_target(previous_prefix) if previous_prefix else None
 
 
+def _gate_prefetch_weight(weight, packed_gate, x):
+    # AddRmsNorm produces contiguous ND activations of this shape and dtype.
+    return packed_gate if packed_gate is not None and is_swiglu_mlp_batch(x) else weight
+
+
 def attention_all_reduce_with_prefetch(output, prefix):
     # MatmulAllreduceRowParallelOp already calls this inside a custom op.
     target = _all_reduce_prefetch_target(prefix)
     if target is None:
         return tensor_model_parallel_all_reduce(output)
-    reduce_first = prefix.endswith(".mlp.down_proj")
-    return all_reduce_with_weight_prefetch(output, target[0], target[1], reduce_first, True)
+    return all_reduce_with_weight_prefetch(output, *target)
 
 
 def all_reduce_with_weight_prefetch(
-    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool, defer_join: bool = False
+    output: torch.Tensor,
+    weight: torch.Tensor,
+    ratio: float,
+    reduce_first: bool,
+    defer_join: bool = False,
+    packed_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Keep the token gate and stream operations opaque to torch.compile.
 
@@ -161,6 +180,7 @@ def all_reduce_with_weight_prefetch(
     evaluates the gate with its actual shape. Returning the reduction puts
     the op on the real data path; no unused side-effect-only node is needed.
     """
+    weight = _gate_prefetch_weight(weight, packed_gate, output)
     size = _prefetch_size(weight, ratio)
     if size <= 0 or not 0 < output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
         return tensor_model_parallel_all_reduce(output)
@@ -185,13 +205,21 @@ def all_reduce_with_weight_prefetch(
 
 
 def _all_reduce_with_weight_prefetch_fake(
-    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool, defer_join: bool = False
+    output: torch.Tensor,
+    weight: torch.Tensor,
+    ratio: float,
+    reduce_first: bool,
+    defer_join: bool = False,
+    packed_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty_like(output)
 
 
 def _prefetch_size(weight: torch.Tensor, ratio: float) -> int:
-    return min(int(weight.numel() * weight.element_size() * ratio), MAX_PREFETCH_WEIGHT_SIZE)
+    method = get_weight_prefetch_method()
+    cap = (method.max_prefetch_bytes if method is not None else None) or MAX_PREFETCH_WEIGHT_SIZE
+    weight_bytes = weight.numel() * weight.element_size()
+    return min(int(weight_bytes * ratio), weight_bytes, cap)
 
 
 def _start_prefetch(weight: torch.Tensor, dependency: torch.Tensor, ratio: float, num_tokens: int | None = None):
@@ -224,9 +252,8 @@ def prefetch_gemma_rms_norm(
     attention_prefix: str = "",
     effective_norm_weight: bool = False,
     join_existing_prefetch: bool = False,
+    packed_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Repeat the runtime eligibility check, not a Python trace-time token
-    # decision. Other reductions retain the Norm-overlap fallback.
     if join_existing_prefetch:
         stream = (
             prefetch_stream()
@@ -237,10 +264,13 @@ def prefetch_gemma_rms_norm(
         target = _attention_gate_up_target(attention_prefix) if attention_prefix else None
         prefetched = (
             target is not None
-            and _prefetch_size(target[0], target[1]) > 0
             and 0 < x.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
+            and _prefetch_size(_gate_prefetch_weight(target[0], target[2], x), target[1]) > 0
         )
-        stream = prefetch_stream() if prefetched else _start_prefetch(weight, x, ratio)
+        if prefetched:
+            stream = prefetch_stream()
+        else:
+            stream = _start_prefetch(_gate_prefetch_weight(weight, packed_gate, x), x, ratio)
     scale = norm_weight if effective_norm_weight else 1.0 + norm_weight
     if enable_custom_op():
         output, _, residual_out = torch.ops._C_ascend.npu_add_rms_norm_bias(x, residual, scale, None, epsilon)
@@ -260,6 +290,7 @@ def _prefetch_gemma_rms_norm_fake(
     attention_prefix: str = "",
     effective_norm_weight: bool = False,
     join_existing_prefetch: bool = False,
+    packed_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty_like(x), torch.empty_like(residual)
 
@@ -272,7 +303,7 @@ def prefetch_swiglu(x: torch.Tensor, weight: torch.Tensor, ratio: float) -> torc
 
 
 def attention_gate_with_prefetch(
-    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float
+    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float, fuse_gate: bool = False
 ) -> torch.Tensor:
     """Apply full_attention's output gate, then join o_proj's prefetch.
 
@@ -282,14 +313,14 @@ def attention_gate_with_prefetch(
     linear_attn's out_proj. Returning the real gated result keeps the fence in
     the compiled graph. The guard must match the issue site's.
     """
-    output = attn_output * torch.sigmoid(gate)
+    output = sigmoid_mul(attn_output, gate) if fuse_gate else attn_output * torch.sigmoid(gate)
     if _prefetch_size(weight, ratio) > 0 and 0 < attn_output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
         _finish_prefetch(prefetch_stream())
     return output
 
 
 def _attention_gate_with_prefetch_fake(
-    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float
+    attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float, fuse_gate: bool = False
 ) -> torch.Tensor:
     return torch.empty_like(attn_output)
 
@@ -363,10 +394,16 @@ def dense_mlp_with_prefetch(layer, hidden_states, residual, method):
         float(method.mlp.prefetch_ratio.get("gate_up", 0)),
         attention_prefix,
         True,
+        packed_gate=packed_swiglu_gate_weight(mlp),
     )
+
+    down_ratio = float(method.mlp.prefetch_ratio.get("down", 0))
+    fused = maybe_fused_dense_mlp(mlp, hidden_states, down_ratio)
+    if fused is not None:
+        return fused, residual
     gate_up, _ = mlp.gate_up_proj(hidden_states)
     hidden_states = torch.ops.vllm.prefetch_swiglu(
-        gate_up, mlp.down_proj.weight, float(method.mlp.prefetch_ratio.get("down", 0))
+        gate_up, mlp.down_proj.weight, down_ratio
     )
     # The row-parallel reduction owns next-layer QKV prefetch. Keeping a
     # second issue site here both duplicates it and exposes a token gate to

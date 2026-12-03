@@ -78,10 +78,12 @@ def test_batch_and_dtype_guards():
     assert not mega.supports_mega_gdn_decode(*args)
 
 
+@pytest.mark.parametrize("use_linear_attention_override", [False, True])
 @pytest.mark.parametrize("fused", [True, False])
-def test_output_norm_applied_exactly_once(monkeypatch, fused):
+def test_output_norm_applied_exactly_once(monkeypatch, fused, use_linear_attention_override):
     args = make_case()
     layer, _, qkv, z, b, a, _, output = args
+    layer.out_proj = SimpleNamespace(weight=torch.empty(128, 128))
     layer.norm = Mock(side_effect=lambda x, gate: x + 3)
 
     def core(qkv, b, a, output, mega_z=None):
@@ -90,8 +92,21 @@ def test_output_norm_applied_exactly_once(monkeypatch, fused):
 
     layer._forward_core = core
     monkeypatch.setattr(mega, "get_forward_context", lambda: SimpleNamespace(no_compile_layers={"layer": layer}))
-    monkeypatch.setattr(mega, "get_weight_prefetch_method", lambda: None)
+    method = None
+    if use_linear_attention_override:
+        # The GDN core skips prefetch when the linear attention override is zero,
+        # even when the shared attention ratio would enable it.
+        method = SimpleNamespace(
+            attn=SimpleNamespace(enable=True, prefetch_ratio={"o": 1.0}),
+            get_attn_prefetch_ratio=Mock(return_value=0.0),
+        )
+    monkeypatch.setattr(mega, "get_weight_prefetch_method", lambda: method)
+    prefetch_stream = Mock(side_effect=AssertionError("GDN did not start a prefetch"))
+    monkeypatch.setattr("vllm_ascend.utils.prefetch_stream", prefetch_stream)
     mega.ascend_gdn_core_with_norm(qkv, z, b, a, output, "layer")
+    prefetch_stream.assert_not_called()
+    if method is not None:
+        method.get_attn_prefetch_ratio.assert_called_once_with("linear_attention", "o")
     assert torch.all(output == 7)
     assert layer.norm.call_count == (0 if fused else 1)
 

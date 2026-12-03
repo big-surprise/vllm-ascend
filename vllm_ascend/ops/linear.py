@@ -119,6 +119,9 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
+        from vllm_ascend.ops.swiglu_mlp import prepare_swiglu_mlp_weight
+
+        prepare_swiglu_mlp_weight(layer)
         if maybe_prepare_ffn_nz_weight(layer) or maybe_prepare_attention_nz_weight(layer):
             # No generic NZ conversion may run after the transposed layout.
             self.supports_weight_switch = False
@@ -429,10 +432,7 @@ class AscendRowParallelLinear(RowParallelLinear):
                 output_parallel = self.quant_method.apply(self, input_, bias_)
                 # Shape gating must happen inside the custom op, after
                 # tracing, so decode captures retain the prefetch path.
-                reduce_first = self.prefix.endswith(".mlp.down_proj")
-                output = torch.ops.vllm.all_reduce_with_weight_prefetch(
-                    output_parallel, _probe_target[0], _probe_target[1], reduce_first, True
-                )
+                output = torch.ops.vllm.all_reduce_with_weight_prefetch(output_parallel, *_probe_target)
                 if not self.return_bias:
                     return output
                 return output, (self.bias if self.skip_bias_add else None)

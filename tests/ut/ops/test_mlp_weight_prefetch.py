@@ -6,16 +6,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm_ascend.ops.linear import AscendRowParallelLinear
 
 from vllm_ascend.ops import mlp_weight_prefetch as prefetch
-from vllm_ascend.ops.linear import AscendRowParallelLinear
+from vllm_ascend.ops import weight_prefetch
 
 
 @pytest.mark.parametrize("effective", [False, True])
 def test_prefetch_gemma_accepts_raw_or_effective_scale(monkeypatch, effective):
     from unittest.mock import Mock
 
-    monkeypatch.setattr(prefetch, "_start_prefetch", lambda *args: None)
+    monkeypatch.setattr(prefetch, "_start_prefetch", lambda *args, **kwargs: None)
     monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
     kernel = Mock(side_effect=lambda x, r, w, eps: (x, None, r))
     monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", kernel)
@@ -78,7 +79,7 @@ def test_runtime_token_gate_and_fence_order(prefetch_runtime, tokens, reduce_fir
 def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
     events, requests = prefetch_runtime
     weight = torch.empty(16, 8)
-    monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda prefix: (weight, ratio))
+    monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda prefix: (weight, ratio, None))
     monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
 
     def add_rms_norm(x, residual, scale, epsilon):
@@ -134,6 +135,26 @@ def test_ratio_and_byte_cap(prefetch_runtime, monkeypatch, ratio):
         assert requests[0][2] == min(int(weight.numel() * weight.element_size() * ratio), 64)
 
 
+@pytest.mark.parametrize("reduce_first", [False, True])
+def test_configured_cap_applies_to_both_reduction_prefetch_paths(prefetch_runtime, monkeypatch, reduce_first):
+    _, requests = prefetch_runtime
+    monkeypatch.setattr(prefetch, "MAX_PREFETCH_WEIGHT_SIZE", 64)
+    method = SimpleNamespace(max_prefetch_bytes=96)
+    monkeypatch.setattr(prefetch, "get_weight_prefetch_method", lambda: method)
+    x, weight = torch.randn(1, 8), torch.empty(4, 8)
+    torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first)
+    assert requests[0][2] == 96
+
+
+@pytest.mark.parametrize("cap, expected", [(None, 128), (96, 96)])
+def test_configured_cap_applies_to_generic_prefetch(prefetch_runtime, monkeypatch, cap, expected):
+    _, requests = prefetch_runtime
+    method = SimpleNamespace(max_prefetch_bytes=cap)
+    monkeypatch.setattr(weight_prefetch, "get_weight_prefetch_method", lambda: method)
+    weight_prefetch.maybe_npu_prefetch(torch.empty(4, 8), torch.empty(1, 8))
+    assert requests[0][2] == expected
+
+
 def row_projection(prefix, **kwargs):
     layer = AscendRowParallelLinear.__new__(AscendRowParallelLinear)
     torch.nn.Module.__init__(layer)
@@ -162,7 +183,11 @@ def decoder_layers(monkeypatch):
         is_qwen_dense=True,
         use_qwen_dense_mlp_prefetch=True,
         mlp=SimpleNamespace(prefetch_ratio={"gate_up": 1.0}),
-        attn=SimpleNamespace(enable=True, prefetch_ratio={"qkv": 1.0}),
+        max_prefetch_bytes=None,
+        get_attn_prefetch_ratio=lambda attention_type, projection: {
+            ("linear_attention", "qkv"): 0.25,
+            ("full_attention", "qkv"): 0.75,
+        }[attention_type, projection],
     )
     monkeypatch.setattr(prefetch, "get_weight_prefetch_method", lambda: method)
     monkeypatch.setattr(prefetch, "_EXTRA_CTX", SimpleNamespace(model_instance=object()))
@@ -197,7 +222,9 @@ def test_next_qkv_supports_split_fused_and_full_attention(decoder_layers, projec
         mlp=SimpleNamespace(down_proj=row_projection("language_model.model.layers.1.mlp.down_proj")),
     )
     prefix = decoder_layers[0].mlp.down_proj.prefix
-    assert prefetch._next_layer_input_proj_target(prefix)[0] is weight
+    target_weight, ratio = prefetch._next_layer_input_proj_target(prefix)
+    assert target_weight is weight
+    assert ratio == (0.75 if projection_name == "qkv_proj" else 0.25)
     assert prefetch.input_norm_qkv_prefetch_target(decoder_layers[1])[0] is weight
     assert prefetch.input_norm_qkv_prefetch_target(decoder_layers[0]) is None
     assert prefetch._next_layer_input_proj_target(prefix.replace("layers.0", "layers.1")) is None
@@ -230,7 +257,8 @@ def test_row_forward_retains_prefetch_after_large_shape_trace(prefetch_runtime, 
     layer.bias = None
     layer.quant_method = SimpleNamespace(apply=lambda module, x, bias: x * 3)
     weight = torch.empty(16, 8)
-    monkeypatch.setattr(prefetch, "_all_reduce_prefetch_target", lambda prefix: (weight, 1.0))
+    packed = torch.empty(1, 16, 8)
+    monkeypatch.setattr(prefetch, "_all_reduce_prefetch_target", lambda prefix: (weight, 1.0, False, True, packed))
     graphs = []
 
     def backend(gm, inputs):
@@ -238,16 +266,18 @@ def test_row_forward_retains_prefetch_after_large_shape_trace(prefetch_runtime, 
         return gm.forward
 
     compiled = torch.compile(layer, backend=backend, fullgraph=True, dynamic=True)
-    for tokens in [1024, 4, 1]:
+    for tokens in [1024, 64, 63, 4, 1]:
         events.clear()
         requests.clear()
-        x = torch.randn(tokens, 8)
+        x = torch.randn(tokens, 8, dtype=torch.bfloat16)
         actual = compiled(x)
         if return_bias:
             actual, bias = actual
             assert bias is None
         torch.testing.assert_close(actual, x * 3 + 2, rtol=0, atol=0)
         assert len(requests) == (0 if tokens >= 500 else 1)
+        if requests:
+            assert requests[0][0] is (packed if tokens < 64 else weight)
     assert graphs
     for gm in graphs:
         assert sum("vllm.all_reduce_with_weight_prefetch" in str(node.target) for node in gm.graph.nodes) == 1
@@ -274,3 +304,66 @@ def test_dynamic_export_preserves_decode_prefetch(prefetch_runtime):
         x = torch.randn(tokens, 8)
         torch.testing.assert_close(exported.module()(x, weight), (x + 2) * 3, rtol=0, atol=0)
         assert len(requests) == (0 if tokens >= 500 else 1)
+
+
+@pytest.mark.parametrize("tokens, use_packed", [(63, True), (64, False)])
+@pytest.mark.parametrize("row_issue", [True, False])
+def test_gate_prefetch_tracks_runtime_weight(
+    prefetch_runtime, decoder_layers, monkeypatch, tokens, use_packed, row_issue
+):
+    events, requests = prefetch_runtime
+    layer = decoder_layers[0]
+    mlp = layer.mlp
+    packed = torch.empty(1, 16, 8)
+    mlp.gate_up_proj._packed_swiglu_mlp_weight = packed
+    mlp.down_proj._packed_swiglu_mlp_weight = torch.empty(1, 8, 8)
+    projection = layer.linear_attn.out_proj
+    projection.input_is_parallel = row_issue
+    x = torch.ones(tokens, 8, dtype=torch.bfloat16)
+    if row_issue:
+        target = prefetch._all_reduce_prefetch_target(projection.prefix)
+        torch.ops.vllm.all_reduce_with_weight_prefetch(x, *target)
+        assert events == ["fork", "prefetch", "reduce"]
+    monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
+    monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", lambda *args: (x, None, x), raising=False)
+    prefetch.prefetch_gemma_rms_norm(
+        x,
+        x,
+        torch.ones(8),
+        mlp.gate_up_proj.weight,
+        1e-6,
+        1.0,
+        projection.prefix,
+        packed_gate=prefetch.packed_swiglu_gate_weight(mlp),
+    )
+    assert events.count("join") == 1 and events[-1] == "join"
+    assert len(requests) == 1
+    assert requests[0][0] is (packed if use_packed else mlp.gate_up_proj.weight)
+
+
+@pytest.mark.parametrize("ratio", [0.0, 1.0])
+def test_mega_gdn_fused_norm_joins_before_o(prefetch_runtime, monkeypatch, ratio):
+    from vllm_ascend.ops import mega_gdn_decode
+
+    events, _ = prefetch_runtime
+    output = torch.empty(1, 8)
+    qkv = torch.empty(1, 8)
+
+    def core(*args, **kwargs):
+        events.append("mega_gdn")
+        return True
+
+    layer = SimpleNamespace(_forward_core=core, out_proj=SimpleNamespace(weight=torch.empty(16, 8)))
+    monkeypatch.setattr(
+        mega_gdn_decode, "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"layer": layer}),
+    )
+    monkeypatch.setattr(
+        mega_gdn_decode, "get_weight_prefetch_method",
+        lambda: SimpleNamespace(get_attn_prefetch_ratio=lambda attention, projection: ratio),
+    )
+    import vllm_ascend.utils as utils
+    monkeypatch.setattr(utils, "prefetch_stream", prefetch.prefetch_stream)
+
+    mega_gdn_decode.ascend_gdn_core_with_norm(qkv, qkv, qkv, qkv, output, "layer")
+    assert events == (["mega_gdn", "join"] if ratio else ["mega_gdn"])

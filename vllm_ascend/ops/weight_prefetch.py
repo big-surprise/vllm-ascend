@@ -8,7 +8,7 @@ from vllm.forward_context import ForwardContext, get_forward_context
 from vllm_ascend.ascend_config import WeightPrefetchConfig
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.linear import AscendQKVParallelLinear, AscendRowParallelLinear
-from vllm_ascend.utils import get_inner_model, is_moe_model
+from vllm_ascend.utils import get_inner_model, get_weight_prefetch_method, is_moe_model
 
 SUPPORTED_MODULES = ["attn", "mlp", "moe"]
 MOE_PREFETCH_TOKEN_THRESHOLD = 96
@@ -76,6 +76,23 @@ class WeightPrefetchMethod:
                 AscendRowParallelLinear.__name__: "o",
             },
         )
+        # Qwen hybrid attention can tune GDN and full attention independently.
+        # Keep the shared config for legacy callers and inherit each omitted key.
+        self.attention_configs = {
+            attention_type: ModuleWeightPrefetchConfig(
+                module_name="attn",
+                enable=weight_prefetch_config.enabled,
+                prefetch_ratio={
+                    **self.attn.prefetch_ratio,
+                    **(weight_prefetch_config.prefetch_ratio.get(config_key, {}) or {}),
+                },
+            )
+            for attention_type, config_key in (
+                ("linear_attention", "linear_attn"),
+                ("full_attention", "full_attn"),
+            )
+        }
+        self.max_prefetch_bytes = weight_prefetch_config.max_prefetch_bytes
         self.moe = ModuleWeightPrefetchConfig(
             module_name="moe",
             enable=weight_prefetch_config.enabled and self.is_moe,
@@ -92,6 +109,10 @@ class WeightPrefetchMethod:
             and get_current_vllm_config().model_config.hf_text_config.model_type == "qwen3_5_text"
         )
         self.use_qwen_dense_mlp_prefetch = self.is_qwen_dense and self.mlp.enable
+
+    def get_attn_prefetch_ratio(self, attention_type: str, projection: str) -> float:
+        config = self.attention_configs.get(attention_type, self.attn)
+        return float(config.prefetch_ratio.get(projection, 0)) if config.enable else 0.0
 
     def maybe_prefetch_attn_weight_preprocess(
         self, layer_cls_name: str, weight: torch.Tensor, start_flag: torch.Tensor
@@ -206,8 +227,7 @@ class WeightPrefetchMethod:
             weight_size = (
                 weight.data.element_size() * weight.data.numel() * self.mlp.prefetch_ratio.get(self.MLP_GATE_UP, 0)
             )
-            if weight_size > MAX_PREFETCH_WEIGHT_SIZE:
-                weight_size = MAX_PREFETCH_WEIGHT_SIZE
+            weight_size = min(weight_size, self.max_prefetch_bytes or MAX_PREFETCH_WEIGHT_SIZE)
             torch.ops.vllm.prefetch_preprocess(weight=weight, start_flag=x_dependency, max_weight_size=int(weight_size))
             _EXTRA_CTX.prefetch_mlp_gate_up_proj = True
 
@@ -223,8 +243,7 @@ class WeightPrefetchMethod:
         _EXTRA_CTX.layer_idx = layer_idx + 1
         if weight_size <= 0:
             return
-        if weight_size > MAX_PREFETCH_WEIGHT_SIZE:
-            weight_size = MAX_PREFETCH_WEIGHT_SIZE
+        weight_size = min(weight_size, self.max_prefetch_bytes or MAX_PREFETCH_WEIGHT_SIZE)
         torch.ops.vllm.prefetch_preprocess(weight=weight, start_flag=x_dependency, max_weight_size=int(weight_size))
         _EXTRA_CTX.prefetch_mlp_down_proj = True
 
@@ -279,4 +298,8 @@ def maybe_npu_prefetch(
     input_size = inputs.element_size() * inputs.numel()
     if max_size <= 0 or max_size > input_size:
         max_size = input_size
+    method = get_weight_prefetch_method()
+    max_prefetch_bytes = method.max_prefetch_bytes if method is not None else None
+    if max_prefetch_bytes is not None:
+        max_size = min(max_size, max_prefetch_bytes)
     torch_npu.npu_prefetch(inputs, dependency, max_size, offset)
