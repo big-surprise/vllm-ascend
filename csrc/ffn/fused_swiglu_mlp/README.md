@@ -6,7 +6,8 @@ The regular A5 vLLM Ascend build includes this operator in its ACLNN custom-op
 package. The build fetches the pinned kernel dependencies listed in
 `op_host/dependencies.cmake`. Offline builds can stage those Git checkouts
 under `csrc/third_party` or the package build's `--cann_3rd_lib_path`. Keep the
-`ops-tensor` submodules at their recorded revisions. The kernel uses CANN 9.2.2.
+`ops-tensor` submodules at their recorded revisions. The package and operator
+tests have been validated with CANN 9.2.0 and 9.2.2.
 
 After installing the package, the model checks for its ACLNN entry points when
 the fused path is enabled.
