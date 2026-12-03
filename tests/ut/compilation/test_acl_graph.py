@@ -398,14 +398,15 @@ class TestACLGraphWrapper(TestBase):
                 )
                 wrapper(torch.tensor([1, 2, 3]), "arg2")
 
-                mock_utils_torch.npu.super_kernel_scope_begin.assert_not_called()
-                mock_utils_torch.npu.super_kernel_scope_end.assert_not_called()
                 if enabled:
+                    mock_utils_torch.npu.super_kernel_scope_begin.assert_called_once_with("full_model")
+                    mock_utils_torch.npu.super_kernel_scope_end.assert_called_once_with("full_model")
                     mock_npu_graph.super_kernel_optimize.assert_called_once_with(
-                        optimize_options={"aggressive_opt_strategies": {"task_breaker_bypass": 1}},
-                        debug_options={"debug_sync_all": 1},
+                        optimize_options={"dcci_after_kernel_end": [".*"]},
                     )
                 else:
+                    mock_utils_torch.npu.super_kernel_scope_begin.assert_not_called()
+                    mock_utils_torch.npu.super_kernel_scope_end.assert_not_called()
                     mock_npu_graph.super_kernel_optimize.assert_not_called()
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
