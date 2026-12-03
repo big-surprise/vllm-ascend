@@ -47,11 +47,11 @@ def prepare_swiglu_mlp_weight(layer):
         return
     if getattr(layer, "gather_output", False) or not getattr(layer, "input_is_parallel", True):
         return
-    if not hasattr(torch.ops._C_ascend, "fused_swiglu_mlp"):
+    if not hasattr(torch.ops._C_ascend, "has_fused_swiglu_mlp"):
         bootstrap_custom_op_env()
         import vllm_ascend.vllm_ascend_C  # noqa: F401
-    if not hasattr(torch.ops._C_ascend, "fused_swiglu_mlp"):
-        raise RuntimeError("fusion_ops_swiglu_mlp requires an A5 build with OPS_TRANSFORMER_ROOT")
+    if not torch.ops._C_ascend.has_fused_swiglu_mlp():
+        raise RuntimeError("fusion_ops_swiglu_mlp requires the A5 vLLM Ascend custom operator package")
     cores = torch.npu.get_device_properties(weight.device).cube_core_num
     if prefix.endswith(".gate_up_proj"):
         if weight.shape[0] % 32:

@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-#ifdef VLLM_ASCEND_ENABLE_SWIGLU_MLP
-
 #include <ATen/ATen.h>
 #include <acl/acl_base.h>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
-#include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
+#include "aclnn_torch_adapter/op_api_common.h"
 
 #include <algorithm>
 #include <cstdint>
 
-extern "C" void launch_fused_mlp(
-    void* x, void* gate, void* down, void* hidden, void* y,
-    uint32_t m, uint32_t k, uint32_t n, uint32_t out, uint32_t cores,
-    uint32_t tile_m, uint32_t gate_tile, uint32_t down_tile,
-    uint32_t l1_k, uint32_t l0_k, uint32_t stages,
-    uint32_t down_m, uint32_t down_l1, uint32_t down_l0, uint32_t down_stages, void* stream);
-
 namespace {
+
+bool has_fused_swiglu_mlp()
+{
+    static const bool available = GetOpApiFuncAddr("aclnnFusedSwigluMlp") != nullptr &&
+                                  GetOpApiFuncAddr("aclnnFusedSwigluMlpGetWorkspaceSize") != nullptr;
+    return available;
+}
 
 at::Tensor fused_swiglu_mlp(const at::Tensor& x, const at::Tensor& gate, const at::Tensor& down,
                           int64_t out_features, int64_t cube_cores)
@@ -51,18 +48,9 @@ at::Tensor fused_swiglu_mlp(const at::Tensor& x, const at::Tensor& gate, const a
                 std::max({k, n, padded_out}) <= INT32_MAX,
                 "Packed SwiGLU MLP dimensions or Cube count are unsupported");
 
-    const int64_t tile_m = (m + 15) / 16 * 16;
-    const int64_t cores = std::min(cube_cores, std::max(gate.size(0), down.size(0)));
     auto hidden = at::empty({m, n}, x.options());
     auto out = at::empty({m, padded_out}, x.options());
-    auto stream = c10_npu::getCurrentNPUStream(x.get_device()).stream(false);
-    at_npu::native::OpCommand::RunOpApi("fused_swiglu_mlp", [=]() -> int {
-        launch_fused_mlp(x.data_ptr(), gate.data_ptr(), down.data_ptr(), hidden.data_ptr(), out.data_ptr(),
-                         m, k, n, padded_out, cores, tile_m, gate_tile, down_tile,
-                         m <= 16 ? 144 : 128, m <= 16 ? 48 : 32, m <= 16 ? 4 : 2,
-                         tile_m, 128, 64, 4, stream);
-        return 0;
-    });
+    EXEC_NPU_CMD(aclnnFusedSwigluMlp, x, gate, down, cube_cores, hidden, out);
     return out.narrow(1, 0, out_features).contiguous();
 }
 
@@ -76,9 +64,9 @@ at::Tensor fused_swiglu_mlp_meta(const at::Tensor& x, const at::Tensor&, const a
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, m)
 {
+    m.def("has_fused_swiglu_mlp() -> bool");
+    m.impl("has_fused_swiglu_mlp", c10::DispatchKey::CompositeExplicitAutograd, &has_fused_swiglu_mlp);
     m.def("fused_swiglu_mlp(Tensor x, Tensor gate, Tensor down, int out_features, int cube_cores) -> Tensor");
     m.impl("fused_swiglu_mlp", c10::DispatchKey::PrivateUse1, TORCH_FN(fused_swiglu_mlp));
     m.impl("fused_swiglu_mlp", c10::DispatchKey::Meta, TORCH_FN(fused_swiglu_mlp_meta));
 }
-
-#endif

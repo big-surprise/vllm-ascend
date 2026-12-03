@@ -112,14 +112,30 @@ __aicore__ inline void RunGate(GM_ADDR x, GM_ADDR w, GM_ADDR h, uint32_t m, uint
 #endif
 }
 
+struct FusedSwigluMlpTilingData {
+    uint32_t m, k, n, out, gate_tile, down_tile;
+};
+
 extern "C" __global__ __aicore__ void fused_swiglu_mlp(
     GM_ADDR x, GM_ADDR gate, GM_ADDR down, GM_ADDR hidden, GM_ADDR y,
-    uint32_t m, uint32_t k, uint32_t n, uint32_t out,
-    uint32_t tileM, uint32_t gateTileN, uint32_t downTileN,
-    uint32_t l1K, uint32_t l0K, uint32_t stages, uint32_t downM, uint32_t downL1, uint32_t downL0, uint32_t downStages)
+    GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(FusedSwigluMlpTilingData);
+    GET_TILING_DATA_WITH_STRUCT(FusedSwigluMlpTilingData, data, tiling);
+    (void)workspace;
 #if defined(MEGA_MOE_ARCH35_DEVICE)
+    const uint32_t m = data.m;
+    const uint32_t k = data.k;
+    const uint32_t n = data.n;
+    const uint32_t out = data.out;
+    const uint32_t gateTileN = data.gate_tile;
+    const uint32_t downTileN = data.down_tile;
+    const uint32_t tileM = (m + 15U) / 16U * 16U;
+    const uint32_t downM = tileM;
+    const uint32_t l1K = m <= 16U ? 144U : 128U;
+    const uint32_t l0K = m <= 16U ? 48U : 32U;
+    const uint32_t stages = m <= 16U ? 4U : 2U;
     RunGate(x, gate, hidden, m, k, n, tileM, gateTileN, l1K, l0K, stages);
 
     // All hidden columns must be visible before any Cube consumes them.
@@ -131,9 +147,9 @@ extern "C" __global__ __aicore__ void fused_swiglu_mlp(
         Kernel<true>::Block::Params params{};
         params.mL1 = params.mL0 = downM;
         params.nL1 = params.nL0 = downTileN;
-        params.kL1 = downL1;
-        params.kL0 = downL0;
-        params.l1Stages = downStages;
+        params.kL1 = 128U;
+        params.kL0 = 64U;
+        params.l1Stages = 4U;
         block.Init(params);
         const uint32_t columns = out / downTileN;
         const uint32_t tiles = ((m + downM - 1) / downM) * columns;
@@ -163,12 +179,4 @@ extern "C" __global__ __aicore__ void fused_swiglu_mlp(
 #endif
 }
 
-extern "C" void launch_fused_mlp(
-    GM_ADDR x, GM_ADDR gate, GM_ADDR down, GM_ADDR hidden, GM_ADDR y,
-    uint32_t m, uint32_t k, uint32_t n, uint32_t out, uint32_t cores,
-    uint32_t tileM, uint32_t gateTileN, uint32_t downTileN,
-    uint32_t l1K, uint32_t l0K, uint32_t stages, uint32_t downM, uint32_t downL1, uint32_t downL0, uint32_t downStages, void* stream)
-{
-    fused_swiglu_mlp<<<cores, nullptr, stream>>>(x, gate, down, hidden, y,
-        m, k, n, out, tileM, gateTileN, downTileN, l1K, l0K, stages, downM, downL1, downL0, downStages);
-}
+#include "lib/matmul_intf.h"
