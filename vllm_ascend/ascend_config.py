@@ -198,6 +198,8 @@ class AscendFusionConfig:
             Prefill uses the existing split and cache writer. Disabled by default.
         fusion_ops_sigmoid_mul: Fuse FullAttn output Sigmoid and Mul for
             supported small batches. Disabled by default.
+        fusion_ops_swiglu_mlp: Fuse Qwen Dense BF16 gate/up, SwiGLU and down
+            projections on Ascend 950 when the local input has 1–63 tokens.
         overlap_gdn_qkvz_ba: Overlap the Vector BA projection with the QKVZ
             projection for Qwen3.5 BF16 single-token decode on Ascend950.
     """
@@ -208,6 +210,7 @@ class AscendFusionConfig:
     overlap_gdn_qkvz_ba: bool = False
     fusion_ops_split_qkv_cache: bool = False
     fusion_ops_sigmoid_mul: bool = False
+    fusion_ops_swiglu_mlp: bool = False
 
 
 @config(config=ConfigDict(frozen=True))

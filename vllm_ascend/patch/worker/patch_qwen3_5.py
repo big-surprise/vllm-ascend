@@ -45,6 +45,7 @@ from vllm_ascend.ops.gdn import (
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
 from vllm_ascend.ops.mlp_weight_prefetch import dense_mlp_with_prefetch
 from vllm_ascend.ops.shared_quant_proj import project_with_shared_quant
+from vllm_ascend.ops.swiglu_mlp import maybe_fused_dense_mlp
 from vllm_ascend.ops.triton.linearnorm import split_qkv_cache  # noqa: F401 - register cache fusion ops
 from vllm_ascend.patch.worker.patch_qwen3_5_gdn_split import apply_gdn_qkv_split_patch
 from vllm_ascend.utils import enable_dense_sp, get_weight_prefetch_method
@@ -285,7 +286,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                     # then reduce its TP partial output back to the local shard.
                     hidden_states = _sequence_parallel_dense_mlp_forward(self.mlp, hidden_states)
             else:
-                hidden_states = self.mlp(hidden_states)
+                fused = maybe_fused_dense_mlp(self.mlp, hidden_states)
+                hidden_states = self.mlp(hidden_states) if fused is None else fused
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
