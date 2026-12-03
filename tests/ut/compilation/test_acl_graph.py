@@ -374,9 +374,6 @@ class TestACLGraphWrapper(TestBase):
         mock_weak_ref_tensors.return_value = "weak_ref_output"
         mock_torch.Tensor = torch.Tensor
 
-        self.exit_stack.enter_context(patch("vllm_ascend.utils.get_ascend_config", self.mock_get_ascend_config))
-        self.mock_get_ascend_config.return_value.weight_prefetch_config.sync_before_matmul = False
-
         for enabled in (False, True):
             with self.subTest(enable_super_kernel=enabled):
                 mock_torch.reset_mock()
@@ -401,14 +398,15 @@ class TestACLGraphWrapper(TestBase):
                 )
                 wrapper(torch.tensor([1, 2, 3]), "arg2")
 
-                mock_utils_torch.npu.super_kernel_scope_begin.assert_not_called()
-                mock_utils_torch.npu.super_kernel_scope_end.assert_not_called()
                 if enabled:
+                    mock_utils_torch.npu.super_kernel_scope_begin.assert_called_once_with("full_model")
+                    mock_utils_torch.npu.super_kernel_scope_end.assert_called_once_with("full_model")
                     mock_npu_graph.super_kernel_optimize.assert_called_once_with(
                         optimize_options={"aggressive_opt_strategies": {"task_breaker_bypass": 1}},
-                        debug_options={"debug_sync_all": 1},
                     )
                 else:
+                    mock_utils_torch.npu.super_kernel_scope_begin.assert_not_called()
+                    mock_utils_torch.npu.super_kernel_scope_end.assert_not_called()
                     mock_npu_graph.super_kernel_optimize.assert_not_called()
 
     @patch("vllm_ascend.compilation.acl_graph.torch")

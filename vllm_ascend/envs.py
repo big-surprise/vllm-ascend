@@ -36,8 +36,6 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
-    # CANN operator search paths, configured by vendor set_env.bash.
-    "ASCEND_CUSTOM_OPP_PATH": lambda: os.getenv("ASCEND_CUSTOM_OPP_PATH", ""),
     # DecodePriorityScheduler: maximum successful pure-decode batches while
     # prefill waits. Default 4; integer >= 0; 0 disables deliberate deferral.
     # Read once at scheduler initialization. Not sensitive.

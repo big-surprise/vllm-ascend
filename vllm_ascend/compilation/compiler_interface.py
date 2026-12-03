@@ -34,7 +34,7 @@ from vllm.config.utils import Range
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
-from vllm_ascend.utils import COMPILATION_PASS_KEY, super_kernel_debug_options
+from vllm_ascend.utils import COMPILATION_PASS_KEY
 
 
 def compile_fx(graph: GraphModule, example_inputs: list, inner_compile: Callable, decompositions: dict) -> Callable:
@@ -157,7 +157,6 @@ def _configure_backend(
                 options["super_kernel_optimize_options"] = {
                     "aggressive_opt_strategies": {"task_breaker_bypass": 1},
                 }
-                options["super_kernel_debug_options"] = super_kernel_debug_options()
         process_kwargs_options(config, {"options": options})
     else:
         # torchair (reduce-overhead): use nested config structure directly.

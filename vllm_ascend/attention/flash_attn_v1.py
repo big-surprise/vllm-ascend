@@ -50,6 +50,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, enable_dcp, enable_pcp
+from vllm_ascend.ops.flash_attn import get_flash_attn_out_op
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     DeviceMetadataTask,
@@ -323,6 +324,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # find_spec/import_module on every replay is both wasteful and can
         # re-trigger import side effects each step.
         self._flash_attn_op, self._flash_attn_metadata_op = ops
+        self._flash_attn_out_op = get_flash_attn_out_op()
 
     def _flash_attn_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         # The model runner can build separate AscendMetadata objects for
@@ -521,10 +523,22 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # The doc forbids attn_mask under NO_MASK and requires the fixed
         # 2048x2048 lower-triangular int8 mask under CAUSAL, so the two
         # travel together.
+        direct_output = output[:num_tokens]
+        use_direct_output = (
+            self._flash_attn_out_op is not None
+            and direct_output.is_contiguous()
+            and direct_output.dtype == query.dtype
+            and direct_output.device == query.device
+            and direct_output.shape == query.shape
+        )
+        output_kwargs = {"output": direct_output} if use_direct_output else {}
+        if use_direct_output:
+            attention_op = self._flash_attn_out_op
         result = attention_op(
             query,
             self.key_cache,
             self.value_cache,
+            **output_kwargs,
             block_table=block_table,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=None,
@@ -546,6 +560,8 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
             layout_out=FLASH_ATTN_LAYOUT_TND,
             return_softmax_lse=False,
         )
+        if use_direct_output:
+            return output
         # return_softmax_lse=False yields an empty LSE tensor in the
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
