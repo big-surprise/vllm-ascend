@@ -285,7 +285,7 @@ def ascend_gdn_core_with_norm(
             and _prefetch_size(layer.out_proj.weight, ratio) > 0
             and 0 < qkv.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
         ):
-            _finish_prefetch(prefetch_stream(), output)
+            _finish_prefetch(prefetch_stream())
     else:
         flat = output.reshape(-1, output.shape[-1])
         z_flat = z.reshape(-1, z.shape[-1])

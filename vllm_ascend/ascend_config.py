@@ -1647,13 +1647,7 @@ class XliteGraphConfig:
             )
 
 class WeightPrefetchConfig:
-    """Weight-prefetch settings from additional_config.
-
-    sync_before_matmul inserts a full-core Mix barrier after each supported
-    prefetch join and before its MatMul consumer. Default False preserves the
-    existing graph-wide debug synchronization. True requires the
-    SyncAllBoundary OPP and static-kernel/Super Kernel compilation.
-    """
+    """Configuration Object for weight_prefetch_config from additional_config"""
 
     prefetch_ratio: dict = {
         "attn": {"qkv": 1.0, "o": 1.0},
@@ -1663,10 +1657,6 @@ class WeightPrefetchConfig:
 
     def __init__(self, weight_prefetch_config: dict):
         self.enabled = weight_prefetch_config.get("enabled", False)
-        self.sync_before_matmul = validate_additional_config_bool(
-            weight_prefetch_config.get("sync_before_matmul", False),
-            "additional_config.weight_prefetch_config.sync_before_matmul",
-        )
         self.prefetch_ratio = weight_prefetch_config.get("prefetch_ratio", self.prefetch_ratio)
 
 @config

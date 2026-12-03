@@ -17,7 +17,7 @@ from vllm_ascend.compilation.acl_graph import (
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.utils import super_kernel_debug_options, super_kernel_scope, weak_ref_tensor, weak_ref_tensors
+from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
@@ -206,7 +206,9 @@ def torch_npu_graph_wrapper(*args, **kwargs):
                 optimize_options={
                     "aggressive_opt_strategies": {"task_breaker_bypass": 1},
                 },
-                debug_options=super_kernel_debug_options(),
+                debug_options={
+                    "debug_sync_all": 1,
+                }
             )
             logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
     finally:
