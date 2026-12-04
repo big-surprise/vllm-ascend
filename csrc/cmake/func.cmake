@@ -265,7 +265,9 @@ function(add_ops_info_target)
             ${OPS_INFO_EXCLUDE_INI}
             ${OPS_INFO_JSON}
             COMMAND mkdir -p ${CUSTOM_OPS_INFO_DIR}
-            COMMAND cp -f ${OPS_INFO_JSON} ${CUSTOM_OPS_INFO_DIR}
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${OPS_INFO_JSON} ${CUSTOM_OPS_INFO_DIR}
+            DEPENDS op_host_aclnn op_host_aclnnInner op_host_aclnnExc
+                    ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
     )
 
     add_custom_target(${OPS_INFO_TARGET} ALL

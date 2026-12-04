@@ -15,6 +15,7 @@ from vllm_ascend.ops import swiglu_mlp
 @pytest.mark.parametrize(
     "k, n, tokens, fmt",
     [
+        (256, 128, 1, 2),
         (256, 128, 16, 2),
         (256, 128, 16, 29),
         (256, 128, 63, 2),
@@ -28,9 +29,9 @@ def test_swiglu_mlp_input_layout(monkeypatch, k, n, tokens, fmt):
     if not is_950():
         pytest.skip("Requires Ascend 950")
     bootstrap_custom_op_env()
-    pytest.importorskip("vllm_ascend.vllm_ascend_C")
-    if not hasattr(torch.ops._C_ascend, "fused_swiglu_mlp"):
-        pytest.skip("Requires a build with the optional SwiGLU MLP kernel")
+    import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+    assert torch.ops._C_ascend.has_fused_swiglu_mlp(), "Missing A5 ACLNN SwiGLU package"
 
     config = SimpleNamespace(
         lora_config=None,
@@ -54,6 +55,13 @@ def test_swiglu_mlp_input_layout(monkeypatch, k, n, tokens, fmt):
     gp, dp = gate._packed_swiglu_mlp_weight, down._packed_swiglu_mlp_weight
     result = torch.ops.vllm.local_swiglu_mlp(arg, gate.weight, down.weight, gp, dp, 0.0)
     torch.testing.assert_close(result, expected, atol=0.015, rtol=0.02)
+    if tokens == 1 and fmt == 2:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            captured = torch.ops.vllm.local_swiglu_mlp(arg, gate.weight, down.weight, gp, dp, 0.0)
+        arg.copy_(torch.randn_like(arg))
+        graph.replay()
+        torch.testing.assert_close(captured, down(torch_npu.npu_swiglu(gate(arg))), atol=0.015, rtol=0.02)
     if fmt == 29:
         assert arg.is_contiguous()
         with pytest.raises(RuntimeError, match="ND input storage"):

@@ -546,119 +546,184 @@ constexpr int32_t kMaxSsmStateElements =
 // Each UB row holds one head of 128 contiguous BF16 channels. Keep the
 // input next to the history: rows 1..3 are also the next cache contents.
 constexpr int32_t kConvRowBytes = kHeadDim * sizeof(bfloat16_t);
-constexpr int32_t kConvHistHalf0 = 0;
 constexpr int32_t kConvInputHalf = 3 * kConvRowBytes;
 constexpr int32_t kConvOutputHalf = 4 * kConvRowBytes;
 constexpr int32_t kConvWeightBase = 0;
 constexpr int32_t kConvBuffer0 = 4 * kConvRowBytes;
 constexpr int32_t kConvBuffer1 = kConvBuffer0 + 5 * kConvRowBytes;
 
-AICORE PTO_INLINE void ConvSilu128(__ubuf__ bfloat16_t *samples,
-                                   __ubuf__ bfloat16_t *weights,
-                                   __ubuf__ bfloat16_t *output)
+namespace conv_micro = AscendC::MicroAPI;
+
+static __simd_callee__ inline void LoadBf16AsFloat(conv_micro::RegTensor<float> &value,
+                                   __ubuf__ bfloat16_t *address, conv_micro::MaskReg mask)
 {
-    namespace micro = AscendC::MicroAPI;
-    static constexpr micro::CastTrait widen = {micro::RegLayout::ZERO, micro::SatMode::UNKNOWN,
-        micro::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
-    static constexpr micro::CastTrait narrow = {micro::RegLayout::ZERO, micro::SatMode::NO_SAT,
-        micro::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+    static constexpr conv_micro::CastTrait widen = {
+        conv_micro::RegLayout::ZERO, conv_micro::SatMode::UNKNOWN,
+        conv_micro::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
+    conv_micro::RegTensor<bfloat16_t> row;
+    conv_micro::DataCopy<bfloat16_t, conv_micro::LoadDist::DIST_UNPACK_B16>(row, address);
+    conv_micro::Cast<float, bfloat16_t, widen>(value, row, mask);
+}
+
+static __simd_callee__ inline void StoreConvSilu(__ubuf__ bfloat16_t *address,
+                                    conv_micro::RegTensor<float> &acc, conv_micro::MaskReg mask)
+{
+    static constexpr conv_micro::CastTrait narrow = {
+        conv_micro::RegLayout::ZERO, conv_micro::SatMode::NO_SAT,
+        conv_micro::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+    conv_micro::RegTensor<float> denom;
+    conv_micro::RegTensor<bfloat16_t> row;
+    // Match the FP32 division and BF16 rounding at the GDN hand-off.
+    conv_micro::Muls(denom, acc, -1.0f, mask);
+    conv_micro::Exp(denom, denom, mask);
+    conv_micro::Adds(denom, denom, 1.0f, mask);
+    conv_micro::Div(acc, acc, denom, mask);
+    conv_micro::Cast<bfloat16_t, float, narrow>(row, acc, mask);
+    conv_micro::DataCopy<bfloat16_t, conv_micro::StoreDist::DIST_PACK_B32>(address, row, mask);
+}
+
+template <int32_t FirstBuffer, bool HasSecond = false>
+AICORE PTO_INLINE void ConvSilu128()
+{
+    TileUbDataND<bfloat16_t, 4, kHeadDim> firstTile, secondTile, weightTile;
+    TASSIGN(firstTile, FirstBuffer);
+    TASSIGN(weightTile, kConvWeightBase);
+    auto *first = reinterpret_cast<__ubuf__ bfloat16_t *>(firstTile.data());
+    auto *weights = reinterpret_cast<__ubuf__ bfloat16_t *>(weightTile.data());
+    __ubuf__ bfloat16_t *second = nullptr;
+    if constexpr (HasSecond) {
+        TASSIGN(secondTile, kConvBuffer1);
+        second = reinterpret_cast<__ubuf__ bfloat16_t *>(secondTile.data());
+    }
+    constexpr uint16_t kFp32Lanes = 64;
+    constexpr uint16_t kVectorChunks = kHeadDim / kFp32Lanes;
+    constexpr uint16_t kNumTaps = kConvStateLen + 1;
+    constexpr uint16_t kOutputOffset = kConvOutputHalf / sizeof(bfloat16_t);
     __VEC_SCOPE__ {
-        micro::MaskReg mask = micro::CreateMask<float, micro::MaskPattern::ALL>();
-        for (uint16_t halfIdx = 0; halfIdx < 2; ++halfIdx) {
-            const uint16_t offset = halfIdx * 64;
-            micro::RegTensor<bfloat16_t> row, weight;
-            micro::RegTensor<float> x, w, acc, denom;
-            micro::DataCopy<bfloat16_t, micro::LoadDist::DIST_UNPACK_B16>(row, samples + offset);
-            micro::DataCopy<bfloat16_t, micro::LoadDist::DIST_UNPACK_B16>(weight, weights + offset);
-            micro::Cast<float, bfloat16_t, widen>(x, row, mask);
-            micro::Cast<float, bfloat16_t, widen>(w, weight, mask);
-            micro::Mul(acc, w, x, mask);
-            for (uint16_t tap = 1; tap < 4; ++tap) {
-                const uint16_t i = tap * kHeadDim + offset;
-                micro::DataCopy<bfloat16_t, micro::LoadDist::DIST_UNPACK_B16>(row, samples + i);
-                micro::DataCopy<bfloat16_t, micro::LoadDist::DIST_UNPACK_B16>(weight, weights + i);
-                micro::Cast<float, bfloat16_t, widen>(x, row, mask);
-                micro::Cast<float, bfloat16_t, widen>(w, weight, mask);
-                micro::MulAddDst(acc, x, w, mask);
+        auto mask = conv_micro::CreateMask<float, conv_micro::MaskPattern::ALL>();
+        for (uint16_t chunk = 0; chunk < kVectorChunks; ++chunk) {
+            const uint16_t offset = chunk * kFp32Lanes;
+            conv_micro::RegTensor<float> sample, weight, firstAcc, secondAcc;
+            LoadBf16AsFloat(weight, weights + offset, mask);
+            LoadBf16AsFloat(sample, first + offset, mask);
+            conv_micro::Mul(firstAcc, weight, sample, mask);
+            if constexpr (HasSecond) {
+                LoadBf16AsFloat(sample, second + offset, mask);
+                conv_micro::Mul(secondAcc, weight, sample, mask);
             }
-            // Match the FP32 division and BF16 rounding at the GDN hand-off.
-            micro::Muls(denom, acc, -1.0f, mask);
-            micro::Exp(denom, denom, mask);
-            micro::Adds(denom, denom, 1.0f, mask);
-            micro::Div(acc, acc, denom, mask);
-            micro::Cast<bfloat16_t, float, narrow>(row, acc, mask);
-            micro::DataCopy<bfloat16_t, micro::StoreDist::DIST_PACK_B32>(output + offset, row, mask);
+            // Each request has its own history. Share the widened weights only.
+            for (uint16_t tap = 1; tap < kNumTaps; ++tap) {
+                const uint16_t i = tap * kHeadDim + offset;
+                LoadBf16AsFloat(weight, weights + i, mask);
+                LoadBf16AsFloat(sample, first + i, mask);
+                conv_micro::MulAddDst(firstAcc, sample, weight, mask);
+                if constexpr (HasSecond) {
+                    LoadBf16AsFloat(sample, second + i, mask);
+                    conv_micro::MulAddDst(secondAcc, sample, weight, mask);
+                }
+            }
+            StoreConvSilu(first + kOutputOffset + offset, firstAcc, mask);
+            if constexpr (HasSecond) {
+                StoreConvSilu(second + kOutputOffset + offset, secondAcc, mask);
+            }
         }
     }
 }
 
-template <int32_t BufferBase, int32_t LoadEvent, int32_t ReuseEvent>
+template <int32_t BufferBase>
 AICORE PTO_INLINE void PrefetchConvBatch(
-    __gm__ bfloat16_t *qkv_handle,
-    __gm__ bfloat16_t *conv_state_handle,
+    __gm__ bfloat16_t *qkv_handle, __gm__ bfloat16_t *conv_state_handle,
     int32_t batch_idx, int32_t state_idx, int32_t conv_dim,
-    int64_t conv_state_stride, int32_t channel_offset, bool active)
+    int64_t conv_state_stride, int32_t channel_offset)
 {
-    wait_flag(PIPE_MTE3, PIPE_MTE2, ReuseEvent);
-    if (!active) {
-        set_flag(PIPE_MTE2, PIPE_V, LoadEvent);
-        return;
-    }
     CopyConvHistoryGmToUb(
         conv_state_handle + state_idx * conv_state_stride + channel_offset,
-        BufferBase + kConvHistHalf0, conv_dim);
+        BufferBase, conv_dim);
     CopyGmToUb<
-        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-        kMaxBatchSize * kMaxConvDim, 1, 1, 128, pto::PadValue::Zero>(
+        bfloat16_t, bfloat16_t, 1, 1, 1, 1, kHeadDim, 1, 1, 1,
+        kMaxBatchSize * kMaxConvDim, 1, 1, kHeadDim>(
             qkv_handle + batch_idx * conv_dim + channel_offset,
-            BufferBase + kConvInputHalf, 0, 1, 128);
-    set_flag(PIPE_MTE2, PIPE_V, LoadEvent);
+            BufferBase + kConvInputHalf, 0, 1, kHeadDim);
 }
 
-template <int32_t BufferBase, int32_t LoadEvent, int32_t StoreEvent,
-          int32_t ReuseEvent>
-AICORE PTO_INLINE void ComputeAndStoreConvBatch(
-    __gm__ bfloat16_t *conv_out_handle,
-    __gm__ bfloat16_t *conv_state_out_handle,
+template <int32_t BufferBase>
+AICORE PTO_INLINE void ZeroConvOutput()
+{
+    TileUbDataND<uint16_t, 1, kHeadDim> zeros;
+    TASSIGN(zeros, BufferBase + kConvOutputHalf);
+    TEXPANDS(zeros, static_cast<uint16_t>(0));
+}
+
+template <int32_t BufferBase>
+AICORE PTO_INLINE void StoreConvBatch(
+    __gm__ bfloat16_t *conv_out_handle, __gm__ bfloat16_t *conv_state_out_handle,
     int32_t batch_idx, int32_t state_idx, int32_t conv_dim,
     int64_t conv_state_stride, int32_t channel_offset, bool active)
 {
-    wait_flag(PIPE_MTE2, PIPE_V, LoadEvent);
-    if (!active) {
-        TileUbDataND<uint16_t,1,128> zeros;
-        TASSIGN(zeros,BufferBase+kConvOutputHalf);
-        TEXPANDS(zeros,static_cast<uint16_t>(0));
-        set_flag(PIPE_V,PIPE_MTE3,StoreEvent);
-        wait_flag(PIPE_V,PIPE_MTE3,StoreEvent);
-        CopyUbToGm<uint16_t,uint16_t,1,1,1,1,128,1,1,1,128,1,1,128>(
-            reinterpret_cast<__gm__ uint16_t*>(conv_out_handle)+batch_idx*conv_dim+channel_offset,
-            BufferBase+kConvOutputHalf,0,1,128);
-        set_flag(PIPE_MTE3,PIPE_MTE2,ReuseEvent);
-        return;
-    }
-    TileUbDataND<bfloat16_t, 4, 128> samples, weights;
-    TileUbDataND<bfloat16_t, 1, 128> output;
-    TASSIGN(samples, BufferBase);
-    TASSIGN(weights, kConvWeightBase);
-    TASSIGN(output, BufferBase + kConvOutputHalf);
-    ConvSilu128(reinterpret_cast<__ubuf__ bfloat16_t *>(samples.data()),
-                reinterpret_cast<__ubuf__ bfloat16_t *>(weights.data()),
-                reinterpret_cast<__ubuf__ bfloat16_t *>(output.data()));
-    set_flag(PIPE_V, PIPE_MTE3, StoreEvent);
-    wait_flag(PIPE_V, PIPE_MTE3, StoreEvent);
     CopyUbToGm<
-        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-        kMaxBatchSize * kMaxConvDim, 1, 1, 128>(
+        bfloat16_t, bfloat16_t, 1, 1, 1, 1, kHeadDim, 1, 1, 1,
+        kMaxBatchSize * kMaxConvDim, 1, 1, kHeadDim>(
             conv_out_handle + batch_idx * conv_dim + channel_offset,
-            BufferBase + kConvOutputHalf, 0, 1, 128);
-    CopyConvHistoryUbToGm(
-        conv_state_out_handle + state_idx * conv_state_stride +
-            channel_offset,
-        BufferBase + kConvRowBytes, conv_dim);
-    set_flag(PIPE_MTE3, PIPE_MTE2, ReuseEvent);
+            BufferBase + kConvOutputHalf, 0, 1, kHeadDim);
+    if (active) {
+        CopyConvHistoryUbToGm(
+            conv_state_out_handle + state_idx * conv_state_stride + channel_offset,
+            BufferBase + kConvRowBytes, conv_dim);
+    }
 }
 
 #if defined(PTO_NPU_ARCH_A5)
+static __simd_callee__ inline void StoreGatedNorm(
+    __ubuf__ float *output, __ubuf__ bfloat16_t *gate, __ubuf__ float *weight,
+    conv_micro::RegTensor<float> &value, conv_micro::RegTensor<float> &rms,
+    conv_micro::MaskReg all)
+{
+    conv_micro::RegTensor<float> scale, gateValue, denom;
+    LoadBf16AsFloat(gateValue, gate, all);
+    conv_micro::DataCopy(scale, weight);
+    conv_micro::Mul(value, value, rms, all);
+    conv_micro::Mul(value, value, scale, all);
+    conv_micro::Mul(value, value, gateValue, all);
+    conv_micro::Muls(denom, gateValue, -1.0f, all);
+    conv_micro::Exp(denom, denom, all);
+    conv_micro::Adds(denom, denom, 1.0f, all);
+    conv_micro::Div(value, value, denom, all);
+    conv_micro::DataCopy(output, value, all);
+}
+
+// Keep the BF16 recurrent hand-off and layer_norm_fwd reduction order.
+AICORE PTO_INLINE void GatedRmsNorm128(
+    TileUbDataND<bfloat16_t, 1, 128> &input,
+    TileUbDataND<bfloat16_t, 1, 128> &gate,
+    TileUbDataND<float, 1, 128> &weight,
+    TileUbDataND<float, 1, 128> &output)
+{
+    auto *x = reinterpret_cast<__ubuf__ bfloat16_t *>(input.data());
+    auto *z = reinterpret_cast<__ubuf__ bfloat16_t *>(gate.data());
+    auto *w = reinterpret_cast<__ubuf__ float *>(weight.data());
+    auto *y = reinterpret_cast<__ubuf__ float *>(output.data());
+    constexpr uint16_t kLanes = 64;
+    __VEC_SCOPE__ {
+        auto all = conv_micro::CreateMask<float, conv_micro::MaskPattern::ALL>();
+        auto first = conv_micro::CreateMask<float, conv_micro::MaskPattern::VL1>();
+        conv_micro::RegTensor<float> low, high, square, rms, one;
+        LoadBf16AsFloat(low, x, all);
+        LoadBf16AsFloat(high, x + kLanes, all);
+        conv_micro::Mul(square, low, low, all);
+        conv_micro::Mul(rms, high, high, all);
+        conv_micro::Add(square, square, rms, all);
+        conv_micro::ReduceSum(rms, square, all);
+        conv_micro::Muls(rms, rms, 1.0f / 128.0f, first);
+        conv_micro::Adds(rms, rms, 1.0e-6f, first);
+        conv_micro::Sqrt(rms, rms, first);
+        conv_micro::Duplicate(one, 1.0f, first);
+        conv_micro::Div(rms, one, rms, first);
+        conv_micro::Duplicate(rms, rms, all);
+        StoreGatedNorm(y, z, w, low, rms, all);
+        StoreGatedNorm(y + kLanes, z + kLanes, w + kLanes, high, rms, all);
+    }
+}
+
 namespace a5_b4_deferred {
 
 AICORE PTO_INLINE void NormVectorBarrier()
@@ -1280,7 +1345,6 @@ AICORE PTO_INLINE void Run(
   constexpr int32_t kUbStateCompute = 85504;
   constexpr int32_t kUbPrediction = 151040;
   constexpr int32_t kUbDelta = 151552;
-  constexpr int32_t kUbOutputHalf = 152064;
   constexpr int32_t kUbNormHalf = 152320;
   constexpr int32_t kUbZHalf = 152576;
   constexpr int32_t kUbNormWeightHalf = 152832;
@@ -1387,8 +1451,6 @@ AICORE PTO_INLINE void Run(
   TASSIGN(dt_bias_cache, kUbDtBiasCache);
   mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 128, 1, 128> delta;
   TASSIGN(delta, kUbDelta);
-  mega_gdn_decode_strided_batch_pto::TileUbDataND<bfloat16_t, 1, 128, 1, 128> out_half;
-  TASSIGN(out_half, kUbOutputHalf);
 #if defined(__DAV_VEC__) || defined(__DAV_C220_VEC__)
 #if defined(PTO_NPU_ARCH_A2A3)
   const auto vid = get_subblockid();
@@ -1411,41 +1473,62 @@ AICORE PTO_INLINE void Run(
   const int32_t conv_task_count = conv_tile_count * ((batch_size + 1) / 2);
   for (int32_t conv_tile = vector_core_idx; conv_tile < conv_task_count;
        conv_tile += vector_core_count) {
-    if (conv_tile != vector_core_idx) pipe_barrier(PIPE_ALL);
+    if (conv_tile != vector_core_idx) {
+      // The previous stores follow its vector work. Drain them before MTE2
+      // can overwrite the shared weight and sample buffers.
+      set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+      wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    }
     const int32_t channel_offset = (conv_tile % conv_tile_count) * kHeadDim;
-    const int32_t conv_batch_begin = (conv_tile / conv_tile_count) * 2;
-    CopyConvWeightsGmToUb(conv_weight_handle + channel_offset, kConvWeightBase, conv_dim);
-    const int32_t firstRead = IsBatchOne ? batch_one_read_state_idx : read_state_indices_handle[conv_batch_begin];
-    const int32_t firstWrite = IsBatchOne ? batch_one_write_state_idx : write_state_indices_handle[conv_batch_begin];
-    const bool firstActive = IsBatchOne || IsActiveSlot(num_slots, firstRead, firstWrite);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    PrefetchConvBatch<kConvBuffer0, EVENT_ID2, EVENT_ID0>(
-        qkv_handle, conv_state_handle, conv_batch_begin, firstRead, conv_dim,
-        conv_state_stride, channel_offset, firstActive);
+    const int32_t first = (conv_tile / conv_tile_count) * 2;
+    const int32_t first_read = IsBatchOne ? batch_one_read_state_idx : read_state_indices_handle[first];
+    const int32_t first_write = IsBatchOne ? batch_one_write_state_idx : write_state_indices_handle[first];
+    const bool first_active = IsBatchOne || IsActiveSlot(num_slots, first_read, first_write);
 
-    const int32_t second = conv_batch_begin + 1;
-    const bool hasSecond = !IsBatchOne && second < batch_size;
-    int32_t secondWrite = 0;
-    bool secondActive = false;
-    if (hasSecond) {
-        const int32_t secondRead = read_state_indices_handle[second];
-        secondWrite = write_state_indices_handle[second];
-        secondActive = IsActiveSlot(num_slots, secondRead, secondWrite);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-        PrefetchConvBatch<kConvBuffer1, EVENT_ID3, EVENT_ID1>(
-            qkv_handle, conv_state_handle, second, secondRead, conv_dim,
-            conv_state_stride, channel_offset, secondActive);
+    const int32_t second = first + 1;
+    const bool has_second = !IsBatchOne && second < batch_size;
+    const int32_t second_read = has_second ? read_state_indices_handle[second] : 0;
+    const int32_t second_write = has_second ? write_state_indices_handle[second] : 0;
+    const bool second_active = has_second && IsActiveSlot(num_slots, second_read, second_write);
+
+    if (first_active || second_active) {
+      CopyConvWeightsGmToUb(conv_weight_handle + channel_offset, kConvWeightBase, conv_dim);
+      if (first_active) {
+        PrefetchConvBatch<kConvBuffer0>(qkv_handle, conv_state_handle, first, first_read,
+                                       conv_dim, conv_state_stride, channel_offset);
+      }
+      if (second_active) {
+        PrefetchConvBatch<kConvBuffer1>(qkv_handle, conv_state_handle, second, second_read,
+                                       conv_dim, conv_state_stride, channel_offset);
+      }
+      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
     }
-    ComputeAndStoreConvBatch<kConvBuffer0, EVENT_ID2, EVENT_ID4, EVENT_ID0>(
-        conv_out_handle, conv_state_out_handle, conv_batch_begin, firstWrite, conv_dim,
-        conv_state_stride, channel_offset, firstActive);
-    if (hasSecond) {
-        ComputeAndStoreConvBatch<kConvBuffer1, EVENT_ID3, EVENT_ID5, EVENT_ID1>(
-            conv_out_handle, conv_state_out_handle, second, secondWrite, conv_dim,
-            conv_state_stride, channel_offset, secondActive);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    if constexpr (IsBatchOne) {
+      ConvSilu128<kConvBuffer0>();
+    } else {
+      if (first_active && second_active) {
+        ConvSilu128<kConvBuffer0, true>();
+      } else if (first_active) {
+        ConvSilu128<kConvBuffer0>();
+      } else if (second_active) {
+        ConvSilu128<kConvBuffer1>();
+      }
+      if (!first_active) {
+        ZeroConvOutput<kConvBuffer0>();
+      }
+      if (has_second && !second_active) {
+        ZeroConvOutput<kConvBuffer1>();
+      }
     }
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
+    StoreConvBatch<kConvBuffer0>(conv_out_handle, conv_state_out_handle, first, first_write,
+                                conv_dim, conv_state_stride, channel_offset, first_active);
+    if (has_second) {
+      StoreConvBatch<kConvBuffer1>(conv_out_handle, conv_state_out_handle, second, second_write,
+                                  conv_dim, conv_state_stride, channel_offset, second_active);
+    }
   }
   // Phase 2: make convolution output/state visible to every vector core.
   mega_gdn_decode_strided_batch_pto::SyncAllAiv();
@@ -1744,10 +1827,44 @@ AICORE PTO_INLINE void Run(
           bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1, 1, 1, 1,
           kMaxBatchSize * kMaxNumVHeads, 1, 1, 16, pto::PadValue::Null>(
               b_handle + head_index, kUbBHalf, 0, 1, 1);
+      // The gate inputs have dedicated UB slots, separate from Q/K scratch.
+      CopyGmToUb<float, float, 1, 1, 1, 1, 1, 1, 1, 1,
+                 kMaxNumVHeads, 1, 1, 8>(
+          a_log_handle + head_idx, kUbALogCache, 0, 1, 1);
+      CopyGmToUb<float, float, 1, 1, 1, 1, 1, 1, 1, 1,
+                 kMaxNumVHeads, 1, 1, 8>(
+          dt_bias_handle + head_idx, kUbDtBiasCache, 0, 1, 1);
     }
     if (load_qk || !cache_head_scalars) {
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
+    }
+    // Q/K normalization and the recurrent scalars use disjoint UB regions.
+    // Queue the V and state loads before that vector work.
+    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
+        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
+        kMaxBatchSize * kMaxConvDim, 1, 1, 128, pto::PadValue::Zero>(
+            conv_out_handle + batch_idx * conv_dim +
+                2 * num_k_heads * kHeadDim + head_idx * kHeadDim,
+            kUbVHalf, 0, 1, 128);
+    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
+        float, float, 1, 1, 1, 128, 128, kMaxSsmStateElements,
+        kMaxNumVHeads * kSsmHeadElements, kSsmHeadElements,
+        128, 1, 128, 128, pto::PadValue::Zero>(
+            ssm_state_handle + read_state_idx * ssm_state_stride +
+                head_idx * kSsmHeadElements,
+            kUbState, 0, 128, 128);
+    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
+        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
+        kMaxBatchSize * kMaxNumVHeads * kHeadDim, 1, 1, 128,
+        pto::PadValue::Zero>(
+            z_handle + batch_idx * v_width + head_idx * kHeadDim,
+            kUbZHalf, 0, 1, 128);
+    if (load_norm_weight) {
+      mega_gdn_decode_strided_batch_pto::CopyGmToUb<
+          bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
+          128, 1, 1, 128, pto::PadValue::Zero>(
+              norm_weight_handle, kUbNormWeightHalf, 0, 1, 128);
     }
     if (load_qk) {
       TCVT(q_fp32, q_half, RoundMode::CAST_NONE);
@@ -1781,33 +1898,11 @@ AICORE PTO_INLINE void Run(
       decay = a_cache.GetValue(local_head_index);
       beta_gate = b_cache.GetValue(local_head_index);
     } else {
-      set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
-      wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
-      mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-          float, float, 1, 1, 1, 1, 1, 1, 1, 1,
-          kMaxNumVHeads, 1, 1, 8, pto::PadValue::Null>(
-              a_log_handle + head_idx, kUbScalarTmp, 0, 1, 1);
-      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_tmp_temp_2;
-      TASSIGN(scalar_tmp_temp_2, kUbScalarTmp + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> exp_a_buf_temp_0;
-      TASSIGN(exp_a_buf_temp_0, kUbExpA + 0 * 4);
-      TEXP(exp_a_buf_temp_0, scalar_tmp_temp_2);
-      mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-          float, float, 1, 1, 1, 1, 1, 1, 1, 1,
-          kMaxNumVHeads, 1, 1, 8, pto::PadValue::Null>(
-              dt_bias_handle + head_idx, kUbNormValue, 0, 1, 1);
-      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
-      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
-      VectorBarrier();
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_temp_1;
-      TASSIGN(scalar_temp_1, kUbScalar + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> norm_val_temp_4;
-      TASSIGN(norm_val_temp_4, kUbNormValue + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_tmp_temp_3;
-      TASSIGN(scalar_tmp_temp_3, kUbScalarTmp + 0 * 4);
-      TADD(scalar_tmp_temp_3, scalar_temp_1, norm_val_temp_4);
+      TileUbDataND<float, 1, 8, 1, 1> gate_a_log, gate_dt_bias;
+      TASSIGN(gate_a_log, kUbALogCache);
+      TASSIGN(gate_dt_bias, kUbDtBiasCache);
+      TEXP(exp_a_buf, gate_a_log);
+      TADD(scalar_tmp, scalar, gate_dt_bias);
       set_flag(PIPE_V, PIPE_S, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
       const float x_gate = scalar_tmp.GetValue(0);
@@ -1840,58 +1935,25 @@ AICORE PTO_INLINE void Run(
         TLOG(scalar_work_temp_1, norm_val_temp_5);
 #endif
       }
-      pipe_barrier(PIPE_ALL);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> exp_a_buf_temp_1;
-      TASSIGN(exp_a_buf_temp_1, kUbExpA + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_work_temp_2;
-      TASSIGN(scalar_work_temp_2, kUbScalarWork + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_tmp_temp_5;
-      TASSIGN(scalar_tmp_temp_5, kUbScalarTmp + 0 * 4);
-      TMUL(scalar_tmp_temp_5, exp_a_buf_temp_1, scalar_work_temp_2);
       VectorBarrier();
-      TMULS(scalar_tmp, scalar_tmp, -1.000000e+00f);
+      TMUL(scalar_tmp, exp_a_buf, scalar_work);
       VectorBarrier();
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_tmp_temp_6;
-      TASSIGN(scalar_tmp_temp_6, kUbScalarTmp + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_work_temp_3;
-      TASSIGN(scalar_work_temp_3, kUbScalarWork + 0 * 4);
-      TEXP(scalar_work_temp_3, scalar_tmp_temp_6);
+      TMULS(scalar_tmp, scalar_tmp, -1.0f);
+      VectorBarrier();
+      TEXP(exp_a_buf, scalar_tmp);
+      VectorBarrier();
+      TMULS(scalar_tmp, scalar2, -1.0f);
+      VectorBarrier();
+      TEXP(scalar_work, scalar_tmp);
+      VectorBarrier();
+      TADDS(scalar_tmp, scalar_work, 1.0f);
+      VectorBarrier();
+      TRECIP(scalar_work, scalar_tmp);
       set_flag(PIPE_V, PIPE_S, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-      decay = scalar_work.GetValue(0);
-      VectorBarrier();
-      TMULS(scalar_tmp, scalar2, -1.000000e+00f);
-      VectorBarrier();
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_tmp_temp_7;
-      TASSIGN(scalar_tmp_temp_7, kUbScalarTmp + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_work_temp_4;
-      TASSIGN(scalar_work_temp_4, kUbScalarWork + 0 * 4);
-      TEXP(scalar_work_temp_4, scalar_tmp_temp_7);
-      VectorBarrier();
-      TADDS(scalar_tmp, scalar_work, 1.000000e+00f);
-      VectorBarrier();
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_tmp_temp_8;
-      TASSIGN(scalar_tmp_temp_8, kUbScalarTmp + 0 * 4);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_work_temp_5;
-      TASSIGN(scalar_work_temp_5, kUbScalarWork + 0 * 4);
-      TRECIP(scalar_work_temp_5, scalar_tmp_temp_8);
-      set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-      wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+      decay = exp_a_buf.GetValue(0);
       beta_gate = scalar_work.GetValue(0);
     }
-    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-        kMaxBatchSize * kMaxConvDim, 1, 1, 128, pto::PadValue::Zero>(
-            conv_out_handle + batch_idx * conv_dim +
-                2 * num_k_heads * kHeadDim + head_idx * kHeadDim,
-            kUbVHalf, 0, 1, 128);
-    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-        float, float, 1, 1, 1, 128, 128, kMaxSsmStateElements,
-        kMaxNumVHeads * kSsmHeadElements, kSsmHeadElements,
-        128, 1, 128, 128, pto::PadValue::Zero>(
-            ssm_state_handle + read_state_idx * ssm_state_stride +
-                head_idx * kSsmHeadElements,
-            kUbState, 0, 128, 128);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
     TCVT(v_fp32, v_half, RoundMode::CAST_NONE);
@@ -1913,9 +1975,7 @@ AICORE PTO_INLINE void Run(
     mega_gdn_decode_strided_batch_pto::StateVectorProduct128<FlaSsmStateLayout>(
         pred, h_vec, q_fp32, compute_buf, colsum_tmp);
     }
-    TCVT(out_half, pred, RoundMode::CAST_RINT);
-    VectorBarrier();
-    TMOV(norm_half, out_half);
+    TCVT(norm_half, pred, RoundMode::CAST_RINT);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
     mega_gdn_decode_strided_batch_pto::CopyUbToGm<
@@ -1925,22 +1985,6 @@ AICORE PTO_INLINE void Run(
             ssm_state_out_handle + write_state_idx * ssm_state_stride +
                 head_idx * kSsmHeadElements,
             kUbState, 0, 128, 128);
-    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-        kMaxBatchSize * kMaxNumVHeads * kHeadDim, 1, 1, 128,
-        pto::PadValue::Zero>(
-            z_handle + batch_idx * v_width + head_idx * kHeadDim,
-            kUbZHalf, 0, 1, 128);
-    if (load_norm_weight) {
-      mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-          bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-          128, 1, 1, 128, pto::PadValue::Zero>(
-              norm_weight_handle, kUbNormWeightHalf, 0, 1, 128);
-    }
-    VectorBarrier();
-    TCVT(norm_fp32, norm_half, RoundMode::CAST_NONE);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
     if (defer_norm) {
       const int32_t row=head_index-contiguous_head_start;
       TileUbDataND<bfloat16_t,1,128> cached_output, cached_z;
@@ -1951,74 +1995,40 @@ AICORE PTO_INLINE void Run(
       VectorBarrier();
       continue;
     }
-    TCVT(z_fp32, z_half, RoundMode::CAST_NONE);
     if (load_norm_weight) {
       TCVT(weight_fp32, weight_half, RoundMode::CAST_NONE);
-      norm_weight_loaded=true;
+      norm_weight_loaded = true;
     }
     VectorBarrier();
-    TMUL(square_fp32, norm_fp32, norm_fp32);
-    VectorBarrier();
-    mega_gdn_decode_strided_batch_pto::TileUbDataDN<float, 8, 1, 1, 1> rms_temp_0;
-    TASSIGN(rms_temp_0, kUbRms + 0 * 4);
-    mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 64, 1, 64> tmp_ub_temp_4;
-    TASSIGN(tmp_ub_temp_4, kUbReduceTmp + 0 * 4);
 #if defined(PTO_NPU_ARCH_A5)
-    mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 64> square_low;
-    TASSIGN(square_low, kUbSquare);
-    mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 64> square_high;
-    TASSIGN(square_high, kUbSquare + 64 * sizeof(float));
-    // Match layer_norm_fwd's N=128 reduction tree.
-    TADD(tmp_ub_temp_4, square_low, square_high);
-    VectorBarrier();
-    TROWSUM(rms_temp_0, tmp_ub_temp_4, square_fp32);
-#else
-    TROWSUM(rms_temp_0, square_fp32, tmp_ub_temp_4);
-#endif
-    VectorBarrier();
-    TMULS(rms, rms, 1.0f / 1.280000e+02f);
-    VectorBarrier();
-    TADDS(rms, rms, 1.000000e-06f);
-    VectorBarrier();
-    mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> rms_temp_1;
-    TASSIGN(rms_temp_1, kUbRms + 0 * 4);
-    mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 8, 1, 1> scalar_tmp_temp_9;
-    TASSIGN(scalar_tmp_temp_9, kUbScalarTmp + 0 * 4);
-    TSQRT(scalar_tmp_temp_9, rms_temp_1);
-    VectorBarrier();
-#if defined(PTO_NPU_ARCH_A5)
-    TMULS(rms_temp_1, rms_temp_1, 0.0f);
-    VectorBarrier();
-    TADDS(rms_temp_1, rms_temp_1, 1.0f);
-    VectorBarrier();
-    TDIV(rms_temp_1, rms_temp_1, scalar_tmp_temp_9);
-    VectorBarrier();
-    TROWEXPANDMUL(norm_fp32, norm_fp32, rms_temp_0);
-    VectorBarrier();
-    TMUL(norm_fp32, norm_fp32, weight_fp32);
-    // Preserve layer_norm_fwd's (value * z) / (1 + exp(-z)) order.
-    TMUL(norm_fp32, norm_fp32, z_fp32);
-    VectorBarrier();
-    TMULS(z_fp32, z_fp32, -1.0f);
-    VectorBarrier();
-    TEXP(z_fp32, z_fp32);
-    VectorBarrier();
-    TADDS(z_fp32, z_fp32, 1.0f);
-    VectorBarrier();
-    TDIV(norm_fp32, norm_fp32, z_fp32);
+    GatedRmsNorm128(norm_half, z_half, weight_fp32, norm_fp32);
     VectorBarrier();
     TCVT(final_half, norm_fp32, RoundMode::CAST_ROUND);
 #else
+    TCVT(norm_fp32, norm_half, RoundMode::CAST_NONE);
+    TCVT(z_fp32, z_half, RoundMode::CAST_NONE);
+    VectorBarrier();
+    TMUL(square_fp32, norm_fp32, norm_fp32);
+    VectorBarrier();
+    TileUbDataDN<float, 8, 1, 1, 1> rms_dn;
+    TASSIGN(rms_dn, kUbRms);
+    TileUbDataND<float, 1, 64> reduce_tmp;
+    TASSIGN(reduce_tmp, kUbReduceTmp);
+    TROWSUM(rms_dn, square_fp32, reduce_tmp);
+    VectorBarrier();
+    TMULS(rms, rms, 1.0f / 128.0f);
+    VectorBarrier();
+    TADDS(rms, rms, 1.0e-6f);
+    VectorBarrier();
+    TSQRT(scalar_tmp, rms);
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-    auto scalar_tmp_scalar_temp_0 = scalar_tmp.GetValue(0);
-    TMULS(norm_fp32, norm_fp32, 1.0f / scalar_tmp_scalar_temp_0);
+    TMULS(norm_fp32, norm_fp32, 1.0f / scalar_tmp.GetValue(0));
     VectorBarrier();
     TMUL(norm_fp32, norm_fp32, weight_fp32);
-    mega_gdn_decode_strided_batch_pto::TileUbDataND<float, 1, 128> gate_fp32_temp_0_silu_tmp;
-    TASSIGN(gate_fp32_temp_0_silu_tmp, kUbVectorScratch);
-    mega_gdn_decode_strided_batch_pto::Silu<float, 1, 128>(
-        gate_fp32, z_fp32, gate_fp32_temp_0_silu_tmp);
+    TileUbDataND<float, 1, 128> silu_tmp;
+    TASSIGN(silu_tmp, kUbVectorScratch);
+    Silu<float, 1, 128>(gate_fp32, z_fp32, silu_tmp);
     VectorBarrier();
     TMUL(norm_fp32, norm_fp32, gate_fp32);
     VectorBarrier();
