@@ -458,6 +458,7 @@ class AscendConfig:
             "enable_mc2_hierarchy_comm": false,
             "enable_dsa_cp": false,
             "allreduce_outplace": false,
+            "allreduce_outplace_max_mb": 1.0,
             "enable_flash_attn": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
@@ -627,8 +628,21 @@ class AscendConfig:
     # default path, so enabling it cannot break correctness. See
     # distributed/device_communicators/hccl_outplace_ar.py.
     #
-    #   --additional-config '{"allreduce_outplace": true}'
+    # This switch only enables the path. Whether a given collective takes it
+    # is decided per call by `allreduce_outplace_max_mb`, because the fast
+    # path is a net win for decode (-5.5%) and a large loss for bulk prefill
+    # (+224%).
+    #
+    #   --additional-config '{"allreduce_outplace": true, "allreduce_outplace_max_mb": 1.0}'
     allreduce_outplace: bool = False
+    # Payload ceiling in MiB for the fast path above: a collective is routed
+    # out of place only when numel * element_size <= this value, otherwise it
+    # keeps the default in-place path. Default 1.0 MiB. Must exceed the
+    # largest decode all-reduce (20 KiB x tokens per decode step for
+    # Qwen3.5-27B BF16, i.e. 0.63 MiB at batch 32) and stay below the smallest
+    # prefill all-reduce (21.6 MiB). 0 routes nothing; a negative value means
+    # no ceiling (the old global switch, for A/B).
+    allreduce_outplace_max_mb: float = 1.0
     # Opt in to the CANN ops-transformer Flash Attention backend for A5
     # non-MLA, non-sparse full-attention layers. Validated at backend selection.
     #   --additional-config '{"enable_flash_attn": true}'
@@ -753,6 +767,9 @@ class AscendConfig:
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        # Negative is meaningful (no ceiling); inf/nan are not.
+        if not math.isfinite(self.allreduce_outplace_max_mb):
+            raise ValueError(f"allreduce_outplace_max_mb must be finite, got {self.allreduce_outplace_max_mb}")
         # TODO(zzzzwwjj): remove it after deprecating `enable_mc2_hierarchy_comm`.
         if self.enable_mc2_hierarchy_comm:
             self.mc2_comm_alg = "hierarchy"

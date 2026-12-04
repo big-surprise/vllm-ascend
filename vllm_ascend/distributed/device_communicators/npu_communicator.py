@@ -63,28 +63,44 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.all2all_manager = _NpuAll2AllManager()
 
         # Opt-in out-of-place all-reduce fast path
-        # (--additional-config '{"allreduce_outplace": true}', off by default).
+        # (--additional-config '{"allreduce_outplace": true, "allreduce_outplace_max_mb": 1.0}',
+        # off by default).
         # The default path reduces in place; the fast path issues a direct
         # HcclAllReduce into a fresh receive buffer on the process group's
         # borrowed communicator/collective stream. See hccl_outplace_ar.py.
+        #
+        # The switch only *enables* the path. Which calls actually take it is
+        # decided per call by the payload size budget, so decode keeps the
+        # -5.5% dispatch win while bulk prefill stays on the in-place path
+        # (where the fast path costs +224%).
         self.oop_all_reduce = None
-        if self.world_size > 1 and _allreduce_outplace_requested():
-            from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import (
-                HcclOutOfPlaceAllReduce,
-            )
+        if self.world_size > 1:
+            # Only read the config when the feature could apply at all: a
+            # single-rank communicator must not warn about an unreadable
+            # config for a path it can never take.
+            enable_oop, max_bytes = _outplace_ar_settings()
+            # max_bytes == 0 means "route nothing": an explicit
+            # allreduce_outplace would then build a communicator that never
+            # fires. Skip the setup.
+            if enable_oop and max_bytes != 0:
+                from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import (
+                    HcclOutOfPlaceAllReduce,
+                )
 
-            # HCCL communicator lookup is indexed by the group-local rank,
-            # not the global rank (they differ when the group is not world).
-            self.oop_all_reduce = HcclOutOfPlaceAllReduce.build(
-                group=self.device_group,
-                device=self.device,
-                rank_in_group=self.rank_in_group,
-            )
+                # HCCL communicator lookup is indexed by the group-local rank,
+                # not the global rank (they differ when the group is not world).
+                self.oop_all_reduce = HcclOutOfPlaceAllReduce.build(
+                    group=self.device_group,
+                    device=self.device,
+                    rank_in_group=self.rank_in_group,
+                    max_bytes=max_bytes,
+                )
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        # Per-call eligibility keeps unusual dtypes/layouts on the default
-        # in-place path instead of failing the request.
-        if self.oop_all_reduce is not None and self.oop_all_reduce.accepts(input_):
+        # Per-call routing keeps tensors outside the size budget -- and
+        # unusual dtypes/layouts -- on the default in-place path instead of
+        # failing the request.
+        if self.oop_all_reduce is not None and self.oop_all_reduce.should_use(input_):
             return self.oop_all_reduce.all_reduce(input_)
         return super().all_reduce(input_)
 
@@ -95,15 +111,32 @@ class NPUCommunicator(DeviceCommunicatorBase):
         super().destroy()
 
 
-def _allreduce_outplace_requested() -> bool:
-    """Defensive read: the Ascend config may not be initialised yet when the
-    communicator is constructed, and "config unavailable" must mean "off"."""
+def _outplace_ar_settings() -> tuple[bool, int | None]:
+    """Read ``(enabled, max_bytes)`` from ``--additional-config``.
+
+    The only configuration surface for this feature:
+
+        --additional-config '{"allreduce_outplace": true, "allreduce_outplace_max_mb": 1.0}'
+
+    ``allreduce_outplace`` turns the path on; ``allreduce_outplace_max_mb``
+    bounds the payload it accepts (0 = route nothing, negative = no ceiling).
+    Returns ``(False, 0)`` when the Ascend config is not readable yet, because
+    "unknown configuration" must never mean "enabled".
+    """
     try:
         from vllm_ascend.ascend_config import get_ascend_config
 
-        return bool(get_ascend_config().allreduce_outplace)
+        cfg = get_ascend_config()
+        enabled = bool(cfg.allreduce_outplace)
+        max_mb = float(cfg.allreduce_outplace_max_mb)
     except Exception as exc:  # noqa: BLE001
-        logger.warning_once(
-            "allreduce_outplace stays disabled: Ascend config unreadable (%s).", exc
-        )
-        return False
+        # The Ascend config may not be initialised yet when the communicator
+        # is constructed; stay on the default path in that case.
+        logger.warning_once("allreduce_outplace stays disabled: Ascend config unreadable (%s).", exc)
+        return False, 0
+
+    # Negative means "no ceiling" (historical global-switch behaviour, used
+    # for A/B runs); zero means "route nothing" and is handled by the caller.
+    if max_mb < 0:
+        return enabled, None
+    return enabled, int(max_mb * 1024 * 1024)
