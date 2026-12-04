@@ -56,6 +56,7 @@ Safety nets
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -217,13 +218,15 @@ class HcclOutOfPlaceAllReduce:
     # ------------------------------------------------------------------ #
     # collective
     # ------------------------------------------------------------------ #
-    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+    def all_reduce(self, tensor: torch.Tensor, *, before_wait: Callable[[], None] | None = None) -> torch.Tensor:
         """Reduce-sum ``tensor`` across the group into a *new* tensor."""
         if self._comm is None:
             raise RuntimeError("HcclOutOfPlaceAllReduce already shut down")
 
         out = torch.empty_like(tensor)
         if tensor.numel() == 0:
+            if before_wait is not None:
+                before_wait()
             return out
 
         with torch.npu.device(self.device):
@@ -250,8 +253,20 @@ class HcclOutOfPlaceAllReduce:
                 hcclComm_t(self._comm),
                 aclrtStream_t(self._coll_stream.npu_stream),
             )
-            if compute_stream != self._coll_stream:
-                compute_stream.wait_stream(self._coll_stream)
+            if compute_stream != self._coll_stream and before_wait is not None:
+                # Submit the collective completion notification before the
+                # prefetch notification, then wait for the collective. A
+                # single wait_stream() would record and wait together after
+                # prefetch, reversing the two notification submissions.
+                collective_done = torch.npu.Event()
+                collective_done.record(self._coll_stream)
+                before_wait()
+                compute_stream.wait_event(collective_done)
+            else:
+                if before_wait is not None:
+                    before_wait()
+                if compute_stream != self._coll_stream:
+                    compute_stream.wait_stream(self._coll_stream)
         return out
 
     # ------------------------------------------------------------------ #
