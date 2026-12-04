@@ -239,6 +239,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "mega_gdn_decode"
         "mega_gdn_decode_strided"
         "mega_gdn_decode_strided_batch"
+        "fused_swiglu_mlp"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
