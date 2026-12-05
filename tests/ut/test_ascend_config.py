@@ -1247,6 +1247,11 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         self.assertTrue(AscendFusionConfig(fusion_ops_gdn_gate_norm="true").fusion_ops_gdn_gate_norm)
         self.assertFalse(AscendFusionConfig(fusion_ops_gdn_gate_norm="false").fusion_ops_gdn_gate_norm)
 
+    def test_ascend_fusion_config_flash_attn_out_defaults_off(self):
+        self.assertFalse(AscendFusionConfig().enable_flash_attn_out)
+        self.assertTrue(AscendFusionConfig(enable_flash_attn_out="true").enable_flash_attn_out)
+        self.assertFalse(AscendFusionConfig(enable_flash_attn_out="false").enable_flash_attn_out)
+
     def test_ascend_warmup_config_bool_lax_and_forbid(self):
         cfg = AscendWarmupConfig(enable_early_kernel_warmup="true", enable_early_nz_warmup="false")
         self.assertTrue(cfg.enable_early_kernel_warmup)

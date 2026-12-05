@@ -200,6 +200,12 @@ class AscendFusionConfig:
             supported small batches. Disabled by default.
         fusion_ops_swiglu_mlp: Fuse Qwen Dense BF16 gate/up, SwiGLU and down
             projections on Ascend 950 when the local input has 1–63 tokens.
+        enable_flash_attn_out: Write FlashAttn results directly into the
+            preallocated output buffer via the ``_C_ascend::flash_attn_out``
+            C++ extension, avoiding the post-op copy. Disabled by default:
+            the extension calls ``aclnnFlashAttnGetWorkspaceSize`` directly
+            and has been observed to segfault during graph warmup on some
+            CANN builds. Set to true to restore the direct-output path.
         overlap_gdn_qkvz_ba: Overlap the Vector BA projection with the QKVZ
             projection for Qwen3.5 BF16 single-token decode on Ascend950.
     """
@@ -211,6 +217,7 @@ class AscendFusionConfig:
     fusion_ops_split_qkv_cache: bool = False
     fusion_ops_sigmoid_mul: bool = False
     fusion_ops_swiglu_mlp: bool = False
+    enable_flash_attn_out: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -498,7 +505,8 @@ class AscendConfig:
                 "fusion_ops_gmmswigluquant": true,
                 "fusion_ops_gdn_gate_norm": false,
                 "fusion_ops_mega_gdn_decode": false,
-                "overlap_gdn_qkvz_ba": false
+                "overlap_gdn_qkvz_ba": false,
+                "enable_flash_attn_out": false
             },
             "ascend_warmup_config": {
                 "enable_early_kernel_warmup": false,

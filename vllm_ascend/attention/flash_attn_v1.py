@@ -43,6 +43,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -324,7 +325,15 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # find_spec/import_module on every replay is both wasteful and can
         # re-trigger import side effects each step.
         self._flash_attn_op, self._flash_attn_metadata_op = ops
-        self._flash_attn_out_op = get_flash_attn_out_op()
+        # The flash_attn_out extension calls aclnnFlashAttnGetWorkspaceSize
+        # through a hand-written C++ bridge instead of the CANN Python
+        # wrapper, and can segfault during graph warmup on some builds. Keep
+        # it opt-in: when disabled, forward_impl uses the regular op and
+        # copies its result into the preallocated output buffer.
+        if get_ascend_config().ascend_fusion_config.enable_flash_attn_out:
+            self._flash_attn_out_op = get_flash_attn_out_op()
+        else:
+            self._flash_attn_out_op = None
 
     def _flash_attn_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         # The model runner can build separate AscendMetadata objects for
