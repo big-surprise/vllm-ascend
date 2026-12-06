@@ -154,10 +154,15 @@ def test_v6_fastpath_skips_split_and_passes_zero_copy_strided_views(monkeypatch,
         layer, meta, fused, qkvz, ba, conv_w, output = _make_tp4_decode_fixture(batch)
         calls = []
 
-        def _fake_op(*args):
+        def _fake_v2_op(*args):
             calls.append(args)
 
-        fake_ns = types.SimpleNamespace(mega_gdn_decode_strided_batch=_fake_op)
+        v1_spy = Mock(side_effect=AssertionError("V1 mega_gdn_decode_strided_batch must not run on v6 fastpath!"))
+        fake_ns = types.SimpleNamespace(
+            mega_gdn_decode_strided_batch=v1_spy,
+            mega_gdn_decode_strided_batch_v2=_fake_v2_op,
+            has_mega_gdn_decode_strided_batch_v2=lambda: True,
+        )
         split_spy = Mock(side_effect=AssertionError("split_gdn_projection must not run on v6 decode fastpath!"))
         monkeypatch.setattr(mega, "split_gdn_projection", split_spy)
 
@@ -376,7 +381,12 @@ def test_phase3_strided_ab_compaction_and_phase4_double_buf_event_balance():
                 assert all(not v for v in hw_flags.values()), f"Sticky hardware flags left: {hw_flags}"
 
 
-def test_example_proxy_separates_prefill_http_from_kv_cache():
+def test_example_proxy_separates_prefill_http_from_kv_cache(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import httpx
+
     repo_root = Path(__file__).resolve().parents[3]
     proxy_path = repo_root / "examples" / "disaggregated_prefill_v1" / "load_balance_proxy_server_example.py"
     spec = importlib.util.spec_from_file_location("example_proxy_v3", proxy_path)
@@ -394,3 +404,282 @@ def test_example_proxy_separates_prefill_http_from_kv_cache():
     sched.prefillers[k3].active_kv_cache = 50.0
     sched.release_prefill_http(k3)
     assert sched.begin_request(10.0)["port"] == 18103
+
+    # Verify HTTP 200 with non-JSON or non-dict JSON body releases KV pressure and request_num cleanly
+    sched2 = mod.SharedProxyScheduler([("127.0.0.1", 18100)], [("127.0.0.1", 18200)])
+    rt = mod.WorkerRuntime(sched2)
+    monkeypatch.setattr(mod, "runtime", rt)
+    monkeypatch.setattr(mod, "global_args", types.SimpleNamespace(max_retries=0, retry_delay=0.01))
+    fake_client = MagicMock(spec=httpx.AsyncClient)
+    fake_client.base_url = "http://127.0.0.1:18100/v1"
+    monkeypatch.setattr(rt, "get_client", AsyncMock(return_value=fake_client))
+
+    bad_resp = MagicMock()
+    bad_resp.json.side_effect = ValueError("not json")
+    monkeypatch.setattr(mod, "send_request_to_service", AsyncMock(return_value=bad_resp))
+    with pytest.raises(ValueError, match="not json"):
+        asyncio.run(mod.assign_instances("completions", {"prompt": "hi", "max_tokens": 8}, 64, is_initial_request=True))
+    srv = sched2.prefillers[mod.server_key("127.0.0.1", 18100)]
+    assert srv.active_prefill_http == 0
+    assert srv.active_kv_cache == 0.0
+    assert sched2.request_num == 0
+
+
+    non_dict_resp = MagicMock()
+    non_dict_resp.json.return_value = [1, 2, 3]
+    monkeypatch.setattr(mod, "send_request_to_service", AsyncMock(return_value=non_dict_resp))
+    with pytest.raises(ValueError, match="Prefill response JSON must be a dict"):
+        asyncio.run(mod.assign_instances("completions", {"prompt": "hi", "max_tokens": 8}, 64, is_initial_request=True))
+    assert srv.active_prefill_http == 0
+    assert srv.active_kv_cache == 0.0
+    assert sched2.request_num == 0
+
+
+def test_v6_fastpath_falls_back_to_r3_15arg_when_v2_vendor_unavailable(monkeypatch):
+    try:
+        _init_cfg(b64_single=True, v6_fastpath=True)
+        monkeypatch.setattr(mega, "is_950", lambda: True)
+        monkeypatch.setattr(mega, "get_weight_prefetch_method", lambda: None)
+
+        layer, meta, _, qkvz, ba, conv_w, output = _make_tp4_decode_fixture(32)
+        layer._mega_gdn_v6_fastpath_ready = None  # Force runtime symbol check
+
+        v1_calls = []
+        v2_spy = Mock(side_effect=AssertionError("V2 op must not be called when V2 vendor symbol is unavailable!"))
+        fake_ns = types.SimpleNamespace(
+            mega_gdn_decode_strided_batch=lambda *a: v1_calls.append(a),
+            mega_gdn_decode_strided_batch_v2=v2_spy,
+            has_mega_gdn_decode_strided_batch=lambda: True,
+            has_mega_gdn_decode_strided_batch_v2=lambda: False,
+        )
+
+        def _cpu_split(qkvz_in, ba_in, qkv_d, z_d, hv_d):
+            bh = ba_in.shape[-1] // 2
+            return (
+                qkvz_in[:, :qkv_d].contiguous(),
+                qkvz_in[:, qkv_d : qkv_d + z_d].contiguous().view(qkvz_in.shape[0], -1, hv_d),
+                ba_in[:, :bh].contiguous(),
+                ba_in[:, bh:].contiguous(),
+            )
+
+        split_spy = Mock(side_effect=_cpu_split)
+        monkeypatch.setattr(mega, "split_gdn_projection", split_spy)
+
+        def _core(qkv, b, a, out, mega_z=None):
+            assert mega.supports_mega_gdn_decode(layer, meta, qkv, mega_z, b, a, conv_w, out)
+            mega.run_mega_gdn_decode(layer, meta, qkv, mega_z, b, a, conv_w, out)
+            return True
+
+        layer._forward_core = _core
+        ctx = types.SimpleNamespace(
+            no_compile_layers={layer.prefix: layer},
+            attn_metadata={layer.prefix: meta},
+        )
+        monkeypatch.setattr(mega, "get_forward_context", lambda: ctx)
+        with patch.object(torch.ops, "_C_ascend", fake_ns, create=True):
+            mega.ascend_gdn_core_with_projection(qkvz, ba, output, layer.prefix)
+
+        assert split_spy.call_count == 1
+        v2_spy.assert_not_called()
+        assert len(v1_calls) == 1
+        assert len(v1_calls[0]) == 15
+        assert v1_calls[0][0].is_contiguous()
+    finally:
+        clear_ascend_config()
+
+
+def test_compiled_same_package_and_mixed_r3_r4_vendor_abi_probes(tmp_path):
+    """Spawn clean subprocesses verifying:
+    1) R4 vendor + R4 ext -> both V1 (15-arg) and V2 (16-arg) ready, dladdr resolves R4 libcust_opapi.so.
+    2) R3 vendor + R4 ext -> V1 ready, V2/v6_fastpath False; both v6_fastpath=False and True safely route to 15-arg V1.
+    3) Shadowed ASCEND_CUSTOM_OPP_PATH=R3_vendor:R4_vendor + R4 ext -> dladdr base mismatch forces V2 False.
+    """
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    r4_vendor = repo_root / "vllm_ascend" / "_cann_ops_custom" / "vendors" / "custom_transformer"
+    ext_candidates = list((repo_root / "vllm_ascend").glob("vllm_ascend_C*.so"))
+    if not (r4_vendor / "op_api" / "lib" / "libcust_opapi.so").is_file() or not ext_candidates:
+        pytest.skip("Compiled vllm_ascend_C and R4 custom_transformer vendor not present in this checkout")
+
+    probe_code = """
+import importlib.util, json, os, sys, types
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+import torch, torch_npu
+
+repo = Path(os.environ["PYTHONPATH"])
+ext_so = sorted((repo / "vllm_ascend").glob("vllm_ascend_C*.so"))[0]
+spec = importlib.util.spec_from_file_location("vllm_ascend.vllm_ascend_C", ext_so)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["vllm_ascend.vllm_ascend_C"] = mod
+spec.loader.exec_module(mod)
+
+v1_ready = bool(torch.ops._C_ascend.has_mega_gdn_decode_strided_batch())
+v2_ready = bool(torch.ops._C_ascend.has_mega_gdn_decode_strided_batch_v2())
+v6_ready = bool(torch.ops._C_ascend.has_mega_gdn_decode_v6_fastpath())
+v1_path = torch.ops._C_ascend.mega_gdn_decode_strided_batch_vendor_path()
+v2_path = torch.ops._C_ascend.mega_gdn_decode_strided_batch_v2_vendor_path()
+v1_nargs = len(torch.ops._C_ascend.mega_gdn_decode_strided_batch.default._schema.arguments)
+v2_nargs = len(torch.ops._C_ascend.mega_gdn_decode_strided_batch_v2.default._schema.arguments)
+
+import vllm_ascend.ops.mega_gdn_decode as mega
+from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
+
+route_results = {}
+for flag in (False, True):
+    vc = MagicMock()
+    vc.additional_config = {
+        "ascend_fusion_config": {
+            "fusion_ops_mega_gdn_decode": True,
+            "enable_mega_gdn_b64_single_launch": True,
+            "enable_mega_gdn_v6_fastpath": flag,
+            "fusion_ops_mega_gdn_chunked_batch": False,
+            "mega_gdn_max_batch_size": 128,
+        }
+    }
+    vc.model_config.is_deepseek_mla = False
+    vc.model_config.dtype = torch.bfloat16
+    vc.model_config.is_hybrid = True
+    vc.model_config.use_mla = False
+    vc.model_config.is_encoder_decoder = False
+    vc.model_config.hf_text_config = types.SimpleNamespace()
+    vc.parallel_config.enable_expert_parallel = False
+    vc.parallel_config.tensor_parallel_size = 4
+    vc.parallel_config.data_parallel_size = 1
+    vc.parallel_config.prefill_context_parallel_size = 1
+    vc.parallel_config.decode_context_parallel_size = 1
+    vc.parallel_config.use_sequence_parallel_moe = False
+    vc.scheduler_config = types.SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=16384)
+    vc.kv_transfer_config = None
+    vc.speculative_config = None
+    vc.compilation_config.cudagraph_mode = None
+    vc.observability_config.cudagraph_metrics = False
+    vc.quant_config = None
+    clear_ascend_config()
+    init_ascend_config(vc)
+
+    batch, nk, nv = 16, 4, 12
+    qkv_dim, z_dim, ba_cols = 2560, 1536, 24
+    conv = torch.zeros((32, 3, qkv_dim), dtype=torch.bfloat16)
+    ssm = torch.zeros((32, nv, 128, 128), dtype=torch.float32)
+    layer = types.SimpleNamespace(
+        prefix="model.layers.0.linear_attn", num_spec=0, key_dim=2048, value_dim=6144,
+        head_k_dim=128, head_v_dim=128, conv_kernel_size=4, conv1d=types.SimpleNamespace(bias=None),
+        activation="silu",
+        norm=types.SimpleNamespace(eps=1e-6, norm_before_gate=True, group_size=None, activation="silu",
+                                   weight=torch.ones((128,), dtype=torch.bfloat16)),
+        num_k_heads=16, num_v_heads=48, tp_size=4, kv_cache=(conv, ssm),
+        A_log=torch.zeros((nv,), dtype=torch.float32), _mega_gdn_dt_bias=torch.zeros((nv,), dtype=torch.float32),
+        _mega_gdn_strided_ready=True, _mega_gdn_strided_batch_ready=v1_ready, _mega_gdn_v6_fastpath_ready=None,
+        out_proj=types.SimpleNamespace(weight=torch.zeros((5120, 1536), dtype=torch.bfloat16)),
+    )
+    meta = types.SimpleNamespace(
+        num_prefills=0, num_spec_decodes=0, spec_sequence_masks=None,
+        num_decodes=batch, num_actual_tokens=batch,
+        non_spec_state_indices_tensor=torch.arange(1, batch + 1, dtype=torch.int32),
+    )
+    fused = torch.zeros((batch, qkv_dim + z_dim + ba_cols), dtype=torch.bfloat16)
+    qkvz, ba = fused.split([qkv_dim + z_dim, ba_cols], dim=-1)
+    conv_w = torch.zeros((4, qkv_dim), dtype=torch.bfloat16)
+    out = torch.zeros((batch, nv, 128), dtype=torch.bfloat16)
+    dispatched = []
+
+    def _cpu_split(qkvz_in, ba_in, qkv_d, z_d, hv_d):
+        bh = ba_in.shape[-1] // 2
+        return (
+            qkvz_in[:, :qkv_d].contiguous(),
+            qkvz_in[:, qkv_d : qkv_d + z_d].contiguous().view(qkvz_in.shape[0], -1, hv_d),
+            ba_in[:, :bh].contiguous(),
+            ba_in[:, bh:].contiguous(),
+        )
+
+    def _core(qkv, b, a, out_t, mega_z=None):
+        mega.run_mega_gdn_decode(layer, meta, qkv, mega_z, b, a, conv_w, out_t)
+        return True
+
+    layer._forward_core = _core
+    ctx = types.SimpleNamespace(no_compile_layers={layer.prefix: layer}, attn_metadata={layer.prefix: meta})
+    with patch.object(mega, "is_950", lambda: True), \\
+         patch.object(mega, "get_weight_prefetch_method", lambda: None), \\
+         patch.object(mega, "get_forward_context", lambda: ctx), \\
+         patch.object(mega, "split_gdn_projection", side_effect=_cpu_split) as split_m, \\
+         patch.object(torch.ops._C_ascend, "mega_gdn_decode_strided_batch",
+                      side_effect=lambda *a: dispatched.append(("v1", len(a)))), \\
+         patch.object(torch.ops._C_ascend, "mega_gdn_decode_strided_batch_v2",
+                      side_effect=lambda *a: dispatched.append(("v2", len(a)))):
+        mega.ascend_gdn_core_with_projection(qkvz, ba, out, layer.prefix)
+    route_results[str(flag)] = {"dispatched": dispatched, "split_calls": split_m.call_count}
+    clear_ascend_config()
+
+print("PROBE_JSON:" + json.dumps({
+    "v1_ready": v1_ready, "v2_ready": v2_ready, "v6_ready": v6_ready,
+    "v1_path": v1_path, "v2_path": v2_path,
+    "v1_nargs": v1_nargs, "v2_nargs": v2_nargs,
+    "routes": route_results,
+}))
+"""
+
+    def _run_probe(opp_path: str, ld_prefix: str) -> dict:
+        env = os.environ.copy()
+        env["ASCEND_RT_VISIBLE_DEVICES"] = ""
+        env["PYTHONPATH"] = str(repo_root)
+        env["ASCEND_CUSTOM_OPP_PATH"] = opp_path
+        orig_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{ld_prefix}:{orig_ld}" if orig_ld else ld_prefix
+        proc = subprocess.run([sys.executable, "-c", probe_code], env=env, capture_output=True, text=True, check=True)
+        for line in proc.stdout.splitlines():
+            if line.startswith("PROBE_JSON:"):
+                return json.loads(line[len("PROBE_JSON:") :])
+        raise AssertionError(f"Missing PROBE_JSON in output: {proc.stdout}\\n{proc.stderr}")
+
+    # 1) Same-package R4 vendor + R4 ext
+    r4_lib = str((r4_vendor / "op_api" / "lib" / "libcust_opapi.so").resolve())
+    res_same = _run_probe(str(r4_vendor), str(r4_vendor / "op_api" / "lib"))
+    assert res_same["v1_ready"] is True
+    assert res_same["v2_ready"] is True
+    assert res_same["v6_ready"] is True
+    assert res_same["v1_path"] == r4_lib
+    assert res_same["v2_path"] == r4_lib
+    assert res_same["v1_nargs"] == 15
+    assert res_same["v2_nargs"] == 16
+    assert res_same["routes"]["False"] == {"dispatched": [["v1", 15]], "split_calls": 1}
+    assert res_same["routes"]["True"] == {"dispatched": [["v2", 16]], "split_calls": 0}
+
+    # 2) Mixed R3 vendor + R4 ext (use frozen R3 repo when mounted, else synthetic vendor lacking V2 json)
+    r3_frozen_vendor = Path(
+        "/mnt/share/clowder-qwen35-27b/vllm-ascend-b-r3/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+    )
+    if (r3_frozen_vendor / "op_api" / "lib" / "libcust_opapi.so").is_file():
+        r3_vendor = r3_frozen_vendor
+    else:
+        r3_vendor = tmp_path / "synthetic_r3_vendor"
+        (r3_vendor / "op_api" / "lib").mkdir(parents=True)
+        shutil.copy2(
+            r4_vendor / "op_api" / "lib" / "libcust_opapi.so",
+            r3_vendor / "op_api" / "lib" / "libcust_opapi.so",
+        )
+
+    r3_lib = str((r3_vendor / "op_api" / "lib" / "libcust_opapi.so").resolve())
+    res_mixed = _run_probe(str(r3_vendor), str(r3_vendor / "op_api" / "lib"))
+    assert res_mixed["v1_ready"] is True
+    assert res_mixed["v2_ready"] is False
+    assert res_mixed["v6_ready"] is False
+    assert res_mixed["v1_path"] == r3_lib
+    assert res_mixed["v2_path"] == ""
+    assert res_mixed["routes"]["False"] == {"dispatched": [["v1", 15]], "split_calls": 1}
+    assert res_mixed["routes"]["True"] == {"dispatched": [["v1", 15]], "split_calls": 1}
+
+    # 3) Multi-path shadowed ASCEND_CUSTOM_OPP_PATH=R3_vendor:R4_vendor -> dladdr base mismatch forces V2 False
+    res_shadowed = _run_probe(
+        f"{r3_vendor}:{r4_vendor}",
+        f"{r3_vendor / 'op_api' / 'lib'}:{r4_vendor / 'op_api' / 'lib'}",
+    )
+    assert res_shadowed["v1_ready"] is True
+    assert res_shadowed["v2_ready"] is False
+    assert res_shadowed["v6_ready"] is False
+    assert res_shadowed["routes"]["True"] == {"dispatched": [["v1", 15]], "split_calls": 1}

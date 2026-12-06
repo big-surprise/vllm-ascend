@@ -1048,6 +1048,14 @@ async def assign_instances(
         )
         await runtime.schedule("release_prefill_http", prefiller_key)
         prefill_http_released = True
+        diagnostic_phase(request_id, "prefill_http_done")
+        response_json = response.json()
+        if not isinstance(response_json, dict):
+            raise ValueError(f"Prefill response JSON must be a dict, got {type(response_json).__name__}")
+        kv_transfer_params = response_json.get("kv_transfer_params", {})
+        if kv_transfer_params:
+            req_data["kv_transfer_params"] = kv_transfer_params
+        prefiller_cached_tokens = extract_cached_tokens(response_json)
     except (Exception, asyncio.CancelledError):
         await _abort_prefill_selection(
             runtime,
@@ -1057,13 +1065,6 @@ async def assign_instances(
             release_prefill_http=not prefill_http_released,
         )
         raise
-
-    diagnostic_phase(request_id, "prefill_http_done")
-    response_json = response.json()
-    kv_transfer_params = response_json.get("kv_transfer_params", {})
-    if kv_transfer_params:
-        req_data["kv_transfer_params"] = kv_transfer_params
-    prefiller_cached_tokens = extract_cached_tokens(response_json)
 
     decoder_key = None
     try:

@@ -239,6 +239,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "mega_gdn_decode"
         "mega_gdn_decode_strided"
         "mega_gdn_decode_strided_batch"
+        "mega_gdn_decode_strided_batch_v2"
         "fused_swiglu_mlp"
     )
 

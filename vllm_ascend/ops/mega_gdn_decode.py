@@ -4,9 +4,7 @@
 """Non-speculative GDN decode using xLLM's MegaGdnDecode ACLNN operator."""
 
 import math
-from functools import lru_cache
 from importlib import import_module
-from pathlib import Path
 
 import torch
 from vllm.forward_context import get_forward_context
@@ -24,27 +22,6 @@ MAX_CACHE_SLOTS = 1024
 STATE_IO_BLOCK = 1024
 NORM_EPS = 1e-6
 logger = init_logger(__name__)
-
-
-@lru_cache(maxsize=1)
-def _mega_gdn_v6_op_json_ready() -> bool:
-    cfg_path = (
-        Path(__file__).resolve().parents[1]
-        / "_cann_ops_custom"
-        / "vendors"
-        / "custom_transformer"
-        / "op_impl"
-        / "ai_core"
-        / "tbe"
-        / "kernel"
-        / "config"
-        / "ascend950"
-        / "mega_gdn_decode_strided_batch.json"
-    )
-    try:
-        return cfg_path.is_file() and '"qkvRowStride"' in cfg_path.read_text(encoding="utf-8")
-    except OSError:
-        return False
 
 
 def mega_gdn_decode_enabled() -> bool:
@@ -74,18 +51,29 @@ def _mega_gdn_single_launch_max_batch(layer) -> int:
 
 
 def _mega_gdn_v6_fastpath_enabled(layer) -> bool:
-    ready = getattr(layer, "_mega_gdn_v6_fastpath_ready", None)
-    if ready is None:
-        ready = getattr(layer, "_mega_gdn_strided_batch_ready", False)
-    if not ready:
-        return False
     from vllm_ascend.ascend_config import get_ascend_config
 
     try:
         fusion_cfg = get_ascend_config().ascend_fusion_config
     except RuntimeError:
         return False
-    return bool(getattr(fusion_cfg, "enable_mega_gdn_v6_fastpath", False)) and is_950()
+    if not (bool(getattr(fusion_cfg, "enable_mega_gdn_v6_fastpath", False)) and is_950()):
+        return False
+    if not hasattr(torch.ops._C_ascend, "mega_gdn_decode_strided_batch_v2"):
+        return False
+    ready = getattr(layer, "_mega_gdn_v6_fastpath_ready", None)
+    if ready is None:
+        ready = bool(
+            hasattr(torch.ops._C_ascend, "has_mega_gdn_decode_strided_batch_v2")
+            and torch.ops._C_ascend.has_mega_gdn_decode_strided_batch_v2()
+        )
+    if not ready:
+        logger.warning_once(
+            "enable_mega_gdn_v6_fastpath=True requested, but aclnnMegaGdnDecodeStridedBatchV2 is "
+            "unavailable in the loaded custom op vendor library; falling back to R3 MegaGdnDecodeStridedBatch."
+        )
+        return False
+    return True
 
 
 def _mega_gdn_effective_max_batch(layer) -> int:
@@ -145,12 +133,9 @@ def prepare_mega_gdn_weights(layer: torch.nn.Module) -> None:
             hasattr(torch.ops._C_ascend, "has_mega_gdn_decode_strided_batch")
             and torch.ops._C_ascend.has_mega_gdn_decode_strided_batch()
         )
-        _mega_gdn_v6_op_json_ready.cache_clear()
         layer._mega_gdn_v6_fastpath_ready = (
-            layer._mega_gdn_strided_batch_ready
-            and hasattr(torch.ops._C_ascend, "has_mega_gdn_decode_v6_fastpath")
-            and torch.ops._C_ascend.has_mega_gdn_decode_v6_fastpath()
-            and _mega_gdn_v6_op_json_ready()
+            hasattr(torch.ops._C_ascend, "has_mega_gdn_decode_strided_batch_v2")
+            and torch.ops._C_ascend.has_mega_gdn_decode_strided_batch_v2()
         )
     source = layer.dt_bias.detach().float().contiguous()
     name = "_mega_gdn_dt_bias"
@@ -299,7 +284,7 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
             cur = (batch - start + (num_chunks - chunk_idx) - 1) // (num_chunks - chunk_idx)
             end = start + cur
             if v6_fastpath:
-                torch.ops._C_ascend.mega_gdn_decode_strided_batch(
+                torch.ops._C_ascend.mega_gdn_decode_strided_batch_v2(
                     qkv_c[start:end],
                     z_c[start:end],
                     b_c[start:end],
@@ -337,11 +322,40 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
                 )
             start = end
         return
+    if 1 <= batch <= single_limit and v6_fastpath:
+        logger.info_once(
+            "Using MegaGdnDecodeStridedBatchV2 for B1-%d with zero-copy strided views and double-buffered ssm_state.",
+            single_limit,
+        )
+        index_arg = indices.to(torch.int32).contiguous()
+        conv_out = torch.empty(qkv.shape, dtype=qkv.dtype, device=qkv.device)
+        if _has_valid_row_strided_inputs(qkv, z, b, a):
+            qkv_in, z_in, b_in, a_in = qkv, z, b, a
+        else:
+            qkv_in, z_in, b_in, a_in = qkv.contiguous(), z.contiguous(), b.contiguous(), a.contiguous()
+        torch.ops._C_ascend.mega_gdn_decode_strided_batch_v2(
+            qkv_in,
+            z_in,
+            b_in,
+            a_in,
+            conv_weight.contiguous(),
+            conv,
+            layer.A_log.contiguous(),
+            layer._mega_gdn_dt_bias,
+            ssm,
+            index_arg,
+            index_arg,
+            layer.norm.weight.contiguous(),
+            conv_out,
+            output[:batch],
+            False,
+            batch > 1,
+        )
+        return
     if 1 <= batch <= single_limit and getattr(layer, "_mega_gdn_strided_batch_ready", False):
         logger.info_once(
-            "Using MegaGdnDecodeStridedBatch for B1-%d without state gather/scatter (v6_fastpath=%s).",
+            "Using MegaGdnDecodeStridedBatch for B1-%d without state gather/scatter.",
             single_limit,
-            v6_fastpath,
         )
         native_op = torch.ops._C_ascend.mega_gdn_decode_strided_batch
     elif batch == 1 and getattr(layer, "_mega_gdn_strided_ready", False):
@@ -350,30 +364,6 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
     if native_op is not None:
         index_arg = indices.to(torch.int32).contiguous()
         conv_out = torch.empty(qkv.shape, dtype=qkv.dtype, device=qkv.device)
-        if v6_fastpath and native_op is torch.ops._C_ascend.mega_gdn_decode_strided_batch:
-            if _has_valid_row_strided_inputs(qkv, z, b, a):
-                qkv_in, z_in, b_in, a_in = qkv, z, b, a
-            else:
-                qkv_in, z_in, b_in, a_in = qkv.contiguous(), z.contiguous(), b.contiguous(), a.contiguous()
-            native_op(
-                qkv_in,
-                z_in,
-                b_in,
-                a_in,
-                conv_weight.contiguous(),
-                conv,
-                layer.A_log.contiguous(),
-                layer._mega_gdn_dt_bias,
-                ssm,
-                index_arg,
-                index_arg,
-                layer.norm.weight.contiguous(),
-                conv_out,
-                output[:batch],
-                False,
-                batch > 1,
-            )
-            return
         native_op(
             qkv.contiguous(),
             z.contiguous(),

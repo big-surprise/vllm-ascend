@@ -2,7 +2,6 @@
 #include "mega_gdn_decode_strided_batch_pto_kernel.h"
 struct MegaGdnDecodeStridedBatchTilingData {
   int64_t batch_size, num_k_heads, num_v_heads, num_slots, conv_slot_stride, ssm_slot_stride;
-  int64_t qkv_row_stride, z_row_stride, b_row_stride, a_row_stride;
 };
 extern "C" __global__ __aicore__ void mega_gdn_decode_strided_batch(
  GM_ADDR qkv, GM_ADDR z, GM_ADDR b, GM_ADDR a, GM_ADDR convWeight, GM_ADDR convState,
@@ -35,7 +34,7 @@ extern "C" __global__ __aicore__ void mega_gdn_decode_strided_batch(
 #endif
    return;
  }
-#define RUN(B,F,DBL) mega_gdn_decode_strided_batch_pto::Run<B,F,false,false,DBL>( \
+#define RUN(B,F) mega_gdn_decode_strided_batch_pto::Run<B,F>( \
  reinterpret_cast<__gm__ bfloat16_t*>(qkv),reinterpret_cast<__gm__ bfloat16_t*>(z), \
  reinterpret_cast<__gm__ bfloat16_t*>(b),reinterpret_cast<__gm__ bfloat16_t*>(a), \
  reinterpret_cast<__gm__ bfloat16_t*>(convWeight),reinterpret_cast<__gm__ bfloat16_t*>(convState), \
@@ -43,14 +42,11 @@ extern "C" __global__ __aicore__ void mega_gdn_decode_strided_batch(
  reinterpret_cast<__gm__ int*>(readStateIndices),reinterpret_cast<__gm__ int*>(writeStateIndices), \
  reinterpret_cast<__gm__ bfloat16_t*>(normWeight),reinterpret_cast<__gm__ bfloat16_t*>(convOut), \
  reinterpret_cast<__gm__ bfloat16_t*>(convStateOut),reinterpret_cast<__gm__ float*>(ssmStateOut), \
- reinterpret_cast<__gm__ bfloat16_t*>(out),data.num_k_heads,data.num_v_heads,data.batch_size, \
- data.conv_slot_stride,data.ssm_slot_stride,data.num_slots, \
- data.qkv_row_stride,data.z_row_stride,data.b_row_stride,data.a_row_stride)
- if constexpr (TILING_KEY_IS(2)) {RUN(true,true,false);}
- else if constexpr (TILING_KEY_IS(12)) {RUN(true,false,false);}
- else if constexpr (TILING_KEY_IS(1)) {RUN(false,true,false);}
- else if constexpr (TILING_KEY_IS(11)) {RUN(false,false,false);}
- else if constexpr (TILING_KEY_IS(21)) {RUN(false,false,true);}
+ reinterpret_cast<__gm__ bfloat16_t*>(out),data.num_k_heads,data.num_v_heads,data.batch_size,data.conv_slot_stride,data.ssm_slot_stride,data.num_slots)
+ if constexpr (TILING_KEY_IS(2)) {RUN(true,true);}
+ else if constexpr (TILING_KEY_IS(12)) {RUN(true,false);}
+ else if constexpr (TILING_KEY_IS(1)) {RUN(false,true);}
+ else if constexpr (TILING_KEY_IS(11)) {RUN(false,false);}
 #undef RUN
 }
 #include "lib/matmul_intf.h"

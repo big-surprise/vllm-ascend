@@ -634,7 +634,7 @@ template <int32_t BufferBase>
 AICORE PTO_INLINE void PrefetchConvBatch(
     __gm__ bfloat16_t *qkv_handle, __gm__ bfloat16_t *conv_state_handle,
     int32_t batch_idx, int32_t state_idx, int32_t conv_dim,
-    int64_t qkv_row_stride, int64_t conv_state_stride, int32_t channel_offset)
+    int64_t conv_state_stride, int32_t channel_offset)
 {
     CopyConvHistoryGmToUb(
         conv_state_handle + state_idx * conv_state_stride + channel_offset,
@@ -642,7 +642,7 @@ AICORE PTO_INLINE void PrefetchConvBatch(
     CopyGmToUb<
         bfloat16_t, bfloat16_t, 1, 1, 1, 1, kHeadDim, 1, 1, 1,
         kMaxBatchSize * kMaxConvDim, 1, 1, kHeadDim>(
-            qkv_handle + static_cast<int64_t>(batch_idx) * qkv_row_stride + channel_offset,
+            qkv_handle + batch_idx * conv_dim + channel_offset,
             BufferBase + kConvInputHalf, 0, 1, kHeadDim);
 }
 
@@ -1304,58 +1304,9 @@ AICORE PTO_INLINE void RunHeads(
 // The generated PTO kernel body follows. The tile shape stays fixed while
 // model-dependent tensor strides and loop bounds come from host tiling data.
 
-AICORE PTO_INLINE void PrefetchHeadPayloadDoubleBuf(
-    __gm__ bfloat16_t *conv_out_handle, __gm__ float *ssm_state_handle,
-    __gm__ bfloat16_t *z_handle, __gm__ int *read_state_indices_handle,
-    __gm__ int *write_state_indices_handle,
-    int32_t head_index, int32_t slot_p,
-    int32_t num_k_heads, int32_t num_v_heads, int32_t conv_dim,
-    int64_t ssm_state_stride, int64_t eff_z_row_stride, int64_t num_slots,
-    int32_t ub_v_half, int32_t ub_state, int32_t ub_z_half,
-    bool (&m2_v_pending)[2], bool (&state_m3_pending)[2], bool (&vz_v_pending)[2])
-{
-    const int32_t batch_idx = head_index / num_v_heads;
-    const int32_t head_idx = head_index % num_v_heads;
-    const int32_t r_idx = *(read_state_indices_handle + batch_idx);
-    const int32_t w_idx = *(write_state_indices_handle + batch_idx);
-    if (!IsActiveSlot(num_slots, r_idx, w_idx)) {
-        return;
-    }
-    if (state_m3_pending[slot_p]) {
-        wait_flag(PIPE_MTE3, PIPE_MTE2, slot_p == 0 ? EVENT_ID0 : EVENT_ID1);
-        state_m3_pending[slot_p] = false;
-    }
-    if (vz_v_pending[slot_p]) {
-        wait_flag(PIPE_V, PIPE_MTE2, slot_p == 0 ? EVENT_ID4 : EVENT_ID5);
-        vz_v_pending[slot_p] = false;
-    }
-    CopyGmToUb<
-        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-        kMaxBatchSize * kMaxConvDim, 1, 1, 128, pto::PadValue::Zero>(
-            conv_out_handle + static_cast<int64_t>(batch_idx) * conv_dim +
-                2 * num_k_heads * kHeadDim + head_idx * kHeadDim,
-            ub_v_half, 0, 1, 128);
-    CopyGmToUb<
-        float, float, 1, 1, 1, 128, 128, kMaxSsmStateElements,
-        kMaxNumVHeads * kSsmHeadElements, kSsmHeadElements,
-        128, 1, 128, 128, pto::PadValue::Zero>(
-            ssm_state_handle + static_cast<int64_t>(r_idx) * ssm_state_stride +
-                head_idx * kSsmHeadElements,
-            ub_state, 0, 128, 128);
-    CopyGmToUb<
-        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-        kMaxBatchSize * kMaxConvDim, 1, 1, 128, pto::PadValue::Zero>(
-            z_handle + static_cast<int64_t>(batch_idx) * eff_z_row_stride +
-                head_idx * kHeadDim,
-            ub_z_half, 0, 1, 128);
-    set_flag(PIPE_MTE2, PIPE_V, slot_p == 0 ? EVENT_ID2 : EVENT_ID3);
-    m2_v_pending[slot_p] = true;
-}
-
 template <bool IsBatchOne, bool FlaSsmStateLayout,
           bool UseA5B4DeferredNorm = false,
-          bool UseA5B4RegBase = false,
-          bool DoubleBufSsmState = false>
+          bool UseA5B4RegBase = false>
 AICORE PTO_INLINE void Run(
     __gm__ bfloat16_t *qkv_handle, __gm__ bfloat16_t *z_handle,
     __gm__ bfloat16_t *b_handle, __gm__ bfloat16_t *a_handle,
@@ -1369,11 +1320,8 @@ AICORE PTO_INLINE void Run(
     __gm__ bfloat16_t *conv_state_out_handle,
     __gm__ float *ssm_state_out_handle, __gm__ bfloat16_t *out_handle,
     int32_t num_k_heads, int32_t num_v_heads, int32_t runtime_batch_size,
-    int64_t conv_slot_stride, int64_t ssm_slot_stride, int64_t num_slots,
-    int64_t qkv_row_stride = 0, int64_t z_row_stride = 0,
-    int64_t b_row_stride = 0, int64_t a_row_stride = 0)
+    int64_t conv_slot_stride, int64_t ssm_slot_stride, int64_t num_slots)
 {
-  static_assert(!DoubleBufSsmState || (!IsBatchOne && !FlaSsmStateLayout));
   // Static UB layout. Regions with multiple names are intentionally reused
   // after the previous value's last consumer.
   constexpr int32_t kUbQHalf = 8704;
@@ -1426,10 +1374,6 @@ AICORE PTO_INLINE void Run(
   const int32_t v_heads_per_k = num_v_heads / num_k_heads;
   const int32_t v_width = num_v_heads * kHeadDim;
   const int64_t ssm_state_stride = ssm_slot_stride;
-  const int64_t eff_qkv_row_stride = qkv_row_stride > 0 ? qkv_row_stride : conv_dim;
-  const int64_t eff_z_row_stride = z_row_stride > 0 ? z_row_stride : v_width;
-  const int64_t eff_b_row_stride = b_row_stride > 0 ? b_row_stride : num_v_heads;
-  const int64_t eff_a_row_stride = a_row_stride > 0 ? a_row_stride : num_v_heads;
   auto cid = get_block_idx();
 
   mega_gdn_decode_strided_batch_pto::TileUbDataND<bfloat16_t, 1, 128, 1, 128> q_half;
@@ -1551,11 +1495,11 @@ AICORE PTO_INLINE void Run(
       CopyConvWeightsGmToUb(conv_weight_handle + channel_offset, kConvWeightBase, conv_dim);
       if (first_active) {
         PrefetchConvBatch<kConvBuffer0>(qkv_handle, conv_state_handle, first, first_read,
-                                       conv_dim, eff_qkv_row_stride, conv_state_stride, channel_offset);
+                                       conv_dim, conv_state_stride, channel_offset);
       }
       if (second_active) {
         PrefetchConvBatch<kConvBuffer1>(qkv_handle, conv_state_handle, second, second_read,
-                                       conv_dim, eff_qkv_row_stride, conv_state_stride, channel_offset);
+                                       conv_dim, conv_state_stride, channel_offset);
       }
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
@@ -1622,49 +1566,18 @@ AICORE PTO_INLINE void Run(
   if (cache_head_scalars) {
     const int32_t head_phase =
         contiguous_head_start % num_v_heads;
-    const bool dense_ab =
-        (eff_a_row_stride == num_v_heads) && (eff_b_row_stride == num_v_heads);
-    const int32_t first_b = contiguous_head_start / num_v_heads;
-    const int32_t last_b =
-        (contiguous_head_start + contiguous_head_count - 1) / num_v_heads;
-    if (dense_ab) {
-      mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-          bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1,
-          kMaxBatchSize * kMaxNumVHeads, 1, 1, 1, 1,
-          1, 64, pto::PadValue::Null>(
-              a_handle + contiguous_head_start, kUbACacheHalfOrScratch, 0, 1,
-              contiguous_head_count);
-      mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-          bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1,
-          kMaxBatchSize * kMaxNumVHeads, 1, 1, 1, 1,
-          1, 64, pto::PadValue::Null>(
-              b_handle + contiguous_head_start, kUbBCacheHalf, 0, 1,
-              contiguous_head_count);
-    } else {
-      for (int32_t r = first_b; r <= last_b; ++r) {
-        const int32_t row_idx = r - first_b;
-        const int32_t seg_first =
-            (r == first_b) ? contiguous_head_start : (r * num_v_heads);
-        const int32_t seg_last =
-            (r == last_b)
-                ? (contiguous_head_start + contiguous_head_count)
-                : ((r + 1) * num_v_heads);
-        const int32_t col_start = seg_first - r * num_v_heads;
-        const int32_t seg_len = seg_last - seg_first;
-        mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-            bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1,
-            kMaxBatchSize * kMaxConvDim, 1, 1, 1, 1,
-            1, 64, pto::PadValue::Null>(
-                a_handle + static_cast<int64_t>(r) * eff_a_row_stride + col_start,
-                kUbState + row_idx * 128, 0, 1, seg_len);
-        mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-            bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1,
-            kMaxBatchSize * kMaxConvDim, 1, 1, 1, 1,
-            1, 64, pto::PadValue::Null>(
-                b_handle + static_cast<int64_t>(r) * eff_b_row_stride + col_start,
-                kUbState + 32768 + row_idx * 128, 0, 1, seg_len);
-      }
-    }
+    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
+        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1,
+        kMaxBatchSize * kMaxNumVHeads, 1, 1, 1, 1,
+        1, 64, pto::PadValue::Null>(
+            a_handle + contiguous_head_start, kUbACacheHalfOrScratch, 0, 1,
+            contiguous_head_count);
+    mega_gdn_decode_strided_batch_pto::CopyGmToUb<
+        bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1,
+        kMaxBatchSize * kMaxNumVHeads, 1, 1, 1, 1,
+        1, 64, pto::PadValue::Null>(
+            b_handle + contiguous_head_start, kUbBCacheHalf, 0, 1,
+            contiguous_head_count);
     mega_gdn_decode_strided_batch_pto::CopyGmToUb<
         float, float, 1, 1, 1, 1, 1,
         kMaxNumVHeads, 1, 1, 1, 1,
@@ -1686,34 +1599,6 @@ AICORE PTO_INLINE void Run(
     for (int32_t i = 0; i < contiguous_head_count; ++i) {
       int32_t source_head = (head_phase + i) % num_v_heads;
       gather_indices.SetValue(i, source_head);
-    }
-    if (!dense_ab) {
-      set_flag(PIPE_MTE2, PIPE_S, EVENT_ID6);
-      wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID6);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<uint16_t, 1, 64> a_dst_u16;
-      TASSIGN(a_dst_u16, kUbACacheHalfOrScratch);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<uint16_t, 1, 64> b_dst_u16;
-      TASSIGN(b_dst_u16, kUbBCacheHalf);
-      int32_t dst_pos = 0;
-      for (int32_t r = first_b; r <= last_b; ++r) {
-        const int32_t row_idx = r - first_b;
-        const int32_t seg_first =
-            (r == first_b) ? contiguous_head_start : (r * num_v_heads);
-        const int32_t seg_last =
-            (r == last_b)
-                ? (contiguous_head_start + contiguous_head_count)
-                : ((r + 1) * num_v_heads);
-        const int32_t seg_len = seg_last - seg_first;
-        mega_gdn_decode_strided_batch_pto::TileUbDataND<uint16_t, 1, 64> a_src_u16;
-        TASSIGN(a_src_u16, kUbState + row_idx * 128);
-        mega_gdn_decode_strided_batch_pto::TileUbDataND<uint16_t, 1, 64> b_src_u16;
-        TASSIGN(b_src_u16, kUbState + 32768 + row_idx * 128);
-        for (int32_t c_idx = 0; c_idx < seg_len; ++c_idx) {
-          a_dst_u16.SetValue(dst_pos, a_src_u16.GetValue(c_idx));
-          b_dst_u16.SetValue(dst_pos, b_src_u16.GetValue(c_idx));
-          ++dst_pos;
-        }
-      }
     }
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
@@ -1854,247 +1739,6 @@ AICORE PTO_INLINE void Run(
   // recurrent output. This removes repeated scalar/reduction launch overhead.
   const bool defer_norm = !IsBatchOne && contiguous_head_count > 1 &&
       contiguous_head_count <= 8;
-  if constexpr (DoubleBufSsmState) {
-    if (contiguous_head_count > 0) {
-      CopyGmToUb<bfloat16_t,bfloat16_t,1,1,1,1,128,1,1,1,128,1,1,128,
-          pto::PadValue::Zero>(norm_weight_handle,kUbNormWeightHalf,0,1,128);
-      set_flag(PIPE_MTE2,PIPE_V,EVENT_ID4);
-      wait_flag(PIPE_MTE2,PIPE_V,EVENT_ID4);
-      TCVT(weight_fp32,weight_half,RoundMode::CAST_NONE);
-      VectorBarrier();
-      norm_weight_loaded=true;
-      pipe_barrier(PIPE_ALL);
-
-      constexpr int32_t kUbVHalf1 = kUbDelta;
-      constexpr int32_t kUbZHalf1 = kUbDelta + 256;
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<bfloat16_t, 1, 128, 1, 128> v_half_1;
-      TASSIGN(v_half_1, kUbVHalf1);
-      mega_gdn_decode_strided_batch_pto::TileUbDataND<bfloat16_t, 1, 128, 1, 128> z_half_1;
-      TASSIGN(z_half_1, kUbZHalf1);
-
-      bool m2_v_pending[2] = {false, false};
-      bool state_m3_pending[2] = {false, false};
-      bool vz_v_pending[2] = {false, false};
-      bool out_m3_pending = false;
-      bool zero_m3_pending = false;
-
-      PrefetchHeadPayloadDoubleBuf(
-          conv_out_handle, ssm_state_handle, z_handle,
-          read_state_indices_handle, write_state_indices_handle,
-          contiguous_head_start, 0,
-          num_k_heads, num_v_heads, conv_dim,
-          ssm_state_stride, eff_z_row_stride, num_slots,
-          kUbVHalf, kUbState, kUbZHalf,
-          m2_v_pending, state_m3_pending, vz_v_pending);
-
-      for (int32_t t = 0; t < contiguous_head_count; ++t) {
-        const int32_t head_index = contiguous_head_start + t;
-        const int32_t cur = t & 1;
-        const int32_t nxt = (t + 1) & 1;
-        const int32_t batch_idx = head_index / num_v_heads;
-        const int32_t head_idx = head_index % num_v_heads;
-        const int32_t qk_head_idx = head_idx / v_heads_per_k;
-        const int32_t qk_group = batch_idx * num_k_heads + qk_head_idx;
-        const bool load_qk = !reuse_qk || qk_group != cached_qk_group;
-        const int32_t read_state_idx = *(read_state_indices_handle + batch_idx);
-        const int32_t write_state_idx = *(write_state_indices_handle + batch_idx);
-
-        if (!IsActiveSlot(num_slots, read_state_idx, write_state_idx)) {
-          if (t + 1 < contiguous_head_count) {
-            PrefetchHeadPayloadDoubleBuf(
-                conv_out_handle, ssm_state_handle, z_handle,
-                read_state_indices_handle, write_state_indices_handle,
-                head_index + 1, nxt,
-                num_k_heads, num_v_heads, conv_dim,
-                ssm_state_stride, eff_z_row_stride, num_slots,
-                nxt == 0 ? kUbVHalf : kUbVHalf1,
-                nxt == 0 ? kUbState : kUbStateCompute,
-                nxt == 0 ? kUbZHalf : kUbZHalf1,
-                m2_v_pending, state_m3_pending, vz_v_pending);
-          }
-          if (defer_norm) {
-            TileUbDataND<uint16_t,1,128> cached_output_zero, cached_z_zero;
-            TASSIGN(cached_output_zero, a5_b4_deferred::kUbCachedReadoutHalf + t * 256);
-            TASSIGN(cached_z_zero, a5_b4_deferred::kUbCachedZHalf + t * 256);
-            TEXPANDS(cached_output_zero, static_cast<uint16_t>(0));
-            TEXPANDS(cached_z_zero, static_cast<uint16_t>(0));
-            VectorBarrier();
-            continue;
-          }
-          if (zero_m3_pending) {
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
-            zero_m3_pending = false;
-          }
-          TileUbDataND<uint16_t,1,128> zeros;
-          TASSIGN(zeros, 0);
-          TEXPANDS(zeros, static_cast<uint16_t>(0));
-          set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
-          wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
-          CopyUbToGm<uint16_t,uint16_t,1,1,1,1,128,1,1,1,128,1,1,128>(
-              reinterpret_cast<__gm__ uint16_t*>(out_handle) + batch_idx * v_width + head_idx * kHeadDim,
-              0, 0, 1, 128);
-          set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
-          zero_m3_pending = true;
-          continue;
-        }
-
-        if (load_qk) {
-          mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-              bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-              kMaxBatchSize * kMaxConvDim, 1, 1, 128, pto::PadValue::Zero>(
-                  conv_out_handle + static_cast<int64_t>(batch_idx) * conv_dim +
-                      qk_head_idx * kHeadDim,
-                  kUbQHalf, 0, 1, 128);
-          mega_gdn_decode_strided_batch_pto::CopyGmToUb<
-              bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-              kMaxBatchSize * kMaxConvDim, 1, 1, 128, pto::PadValue::Zero>(
-                  conv_out_handle + static_cast<int64_t>(batch_idx) * conv_dim +
-                      num_k_heads * kHeadDim + qk_head_idx * kHeadDim,
-                  kUbKHalf, 0, 1, 128);
-          set_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
-          wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
-          TCVT(q_fp32, q_half, RoundMode::CAST_NONE);
-          TCVT(k_fp32, k_half, RoundMode::CAST_NONE);
-          set_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
-          wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
-          VectorBarrier();
-          mega_gdn_decode_strided_batch_pto::NormalizeQk128<true>(
-              q_fp32, norm_sq, norm_val, tmp_ub, scalar_tmp);
-          mega_gdn_decode_strided_batch_pto::NormalizeQk128<false>(
-              k_fp32, norm_sq, norm_val, tmp_ub, scalar_tmp);
-          cached_qk_group = qk_group;
-        }
-
-        const float decay = a_cache.GetValue(t);
-        const float beta_gate = b_cache.GetValue(t);
-
-        if (m2_v_pending[cur]) {
-          wait_flag(PIPE_MTE2, PIPE_V, cur == 0 ? EVENT_ID2 : EVENT_ID3);
-          m2_v_pending[cur] = false;
-        }
-        if (cur == 0) {
-          TCVT(v_fp32, v_half, RoundMode::CAST_NONE);
-        } else {
-          TCVT(v_fp32, v_half_1, RoundMode::CAST_NONE);
-        }
-        VectorBarrier();
-
-        if (t + 1 < contiguous_head_count) {
-          PrefetchHeadPayloadDoubleBuf(
-              conv_out_handle, ssm_state_handle, z_handle,
-              read_state_indices_handle, write_state_indices_handle,
-              head_index + 1, nxt,
-              num_k_heads, num_v_heads, conv_dim,
-              ssm_state_stride, eff_z_row_stride, num_slots,
-              nxt == 0 ? kUbVHalf : kUbVHalf1,
-              nxt == 0 ? kUbState : kUbStateCompute,
-              nxt == 0 ? kUbZHalf : kUbZHalf1,
-              m2_v_pending, state_m3_pending, vz_v_pending);
-        }
-
-        if (cur == 0) {
-          RecurrentVector128(h_vec, q_fp32, k_fp32, v_fp32, pred, decay, beta_gate);
-        } else {
-          RecurrentVector128(compute_buf, q_fp32, k_fp32, v_fp32, pred, decay, beta_gate);
-        }
-        VectorBarrier();
-        TCVT(norm_half, pred, RoundMode::CAST_RINT);
-
-        set_flag(PIPE_V, PIPE_MTE3, cur == 0 ? EVENT_ID0 : EVENT_ID1);
-        wait_flag(PIPE_V, PIPE_MTE3, cur == 0 ? EVENT_ID0 : EVENT_ID1);
-        mega_gdn_decode_strided_batch_pto::CopyUbToGm<
-            float, float, 1, 1, 1, 128, 128, kMaxSsmStateElements,
-            kMaxNumVHeads * kSsmHeadElements, kSsmHeadElements,
-            128, 1, 128, 128>(
-                ssm_state_out_handle + static_cast<int64_t>(write_state_idx) * ssm_state_stride +
-                    head_idx * kSsmHeadElements,
-                cur == 0 ? kUbState : kUbStateCompute, 0, 128, 128);
-        set_flag(PIPE_MTE3, PIPE_MTE2, cur == 0 ? EVENT_ID0 : EVENT_ID1);
-        state_m3_pending[cur] = true;
-
-        if (defer_norm) {
-          TileUbDataND<bfloat16_t,1,128> cached_output, cached_z;
-          TASSIGN(cached_output, a5_b4_deferred::kUbCachedReadoutHalf + t * 256);
-          TASSIGN(cached_z, a5_b4_deferred::kUbCachedZHalf + t * 256);
-          TMOV(cached_output, norm_half);
-          if (cur == 0) {
-            TMOV(cached_z, z_half);
-          } else {
-            TMOV(cached_z, z_half_1);
-          }
-          VectorBarrier();
-        } else {
-          if (out_m3_pending) {
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
-            out_m3_pending = false;
-          }
-#if defined(PTO_NPU_ARCH_A5)
-          if (cur == 0) {
-            GatedRmsNorm128(norm_half, z_half, weight_fp32, norm_fp32);
-          } else {
-            GatedRmsNorm128(norm_half, z_half_1, weight_fp32, norm_fp32);
-          }
-          VectorBarrier();
-          TCVT(final_half, norm_fp32, RoundMode::CAST_ROUND);
-#else
-          TCVT(norm_fp32, norm_half, RoundMode::CAST_NONE);
-          if (cur == 0) {
-            TCVT(z_fp32, z_half, RoundMode::CAST_NONE);
-          } else {
-            TCVT(z_fp32, z_half_1, RoundMode::CAST_NONE);
-          }
-          VectorBarrier();
-          TMUL(square_fp32, norm_fp32, norm_fp32);
-          VectorBarrier();
-          TileUbDataDN<float, 8, 1, 1, 1> rms_dn;
-          TASSIGN(rms_dn, kUbRms);
-          TileUbDataND<float, 1, 64> reduce_tmp;
-          TASSIGN(reduce_tmp, kUbReduceTmp);
-          TROWSUM(rms_dn, square_fp32, reduce_tmp);
-          VectorBarrier();
-          TMULS(rms, rms, 1.0f / 128.0f);
-          VectorBarrier();
-          TADDS(rms, rms, 1.0e-6f);
-          VectorBarrier();
-          TSQRT(scalar_tmp, rms);
-          set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-          wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-          TMULS(norm_fp32, norm_fp32, 1.0f / scalar_tmp.GetValue(0));
-          VectorBarrier();
-          TMUL(norm_fp32, norm_fp32, weight_fp32);
-          TileUbDataND<float, 1, 128> silu_tmp;
-          TASSIGN(silu_tmp, kUbVectorScratch);
-          Silu<float, 1, 128>(gate_fp32, z_fp32, silu_tmp);
-          VectorBarrier();
-          TMUL(norm_fp32, norm_fp32, gate_fp32);
-          VectorBarrier();
-          TCVT(final_half, norm_fp32, RoundMode::CAST_RINT);
-#endif
-          set_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
-          wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID5);
-          mega_gdn_decode_strided_batch_pto::CopyUbToGm<
-              bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-              kMaxBatchSize * kMaxNumVHeads * kHeadDim, 1, 1, 128>(
-                  out_handle + batch_idx * v_width + head_idx * kHeadDim,
-                  kUbFinalHalf, 0, 1, 128);
-          set_flag(PIPE_MTE3, PIPE_V, EVENT_ID5);
-          out_m3_pending = true;
-        }
-        set_flag(PIPE_V, PIPE_MTE2, cur == 0 ? EVENT_ID4 : EVENT_ID5);
-        vz_v_pending[cur] = true;
-      }
-
-      if (m2_v_pending[0]) { wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2); m2_v_pending[0] = false; }
-      if (m2_v_pending[1]) { wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3); m2_v_pending[1] = false; }
-      if (state_m3_pending[0]) { wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0); state_m3_pending[0] = false; }
-      if (state_m3_pending[1]) { wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1); state_m3_pending[1] = false; }
-      if (vz_v_pending[0]) { wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID4); vz_v_pending[0] = false; }
-      if (vz_v_pending[1]) { wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID5); vz_v_pending[1] = false; }
-      if (out_m3_pending) { wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID5); out_m3_pending = false; }
-      if (zero_m3_pending) { wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4); zero_m3_pending = false; }
-      pipe_barrier(PIPE_ALL);
-    }
-  } else {
   if (defer_norm) {
     CopyGmToUb<bfloat16_t,bfloat16_t,1,1,1,1,128,1,1,1,128,1,1,128,
         pto::PadValue::Zero>(norm_weight_handle,kUbNormWeightHalf,0,1,128);
@@ -2174,14 +1818,12 @@ AICORE PTO_INLINE void Run(
     if (!cache_head_scalars) {
       mega_gdn_decode_strided_batch_pto::CopyGmToUb<
           bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1, 1, 1, 1,
-          kMaxBatchSize * kMaxConvDim, 1, 1, 16, pto::PadValue::Null>(
-              a_handle + static_cast<int64_t>(batch_idx) * eff_a_row_stride + head_idx,
-              kUbAHalf, 0, 1, 1);
+          kMaxBatchSize * kMaxNumVHeads, 1, 1, 16, pto::PadValue::Null>(
+              a_handle + head_index, kUbAHalf, 0, 1, 1);
       mega_gdn_decode_strided_batch_pto::CopyGmToUb<
           bfloat16_t, bfloat16_t, 1, 1, 1, 1, 1, 1, 1, 1,
-          kMaxBatchSize * kMaxConvDim, 1, 1, 16, pto::PadValue::Null>(
-              b_handle + static_cast<int64_t>(batch_idx) * eff_b_row_stride + head_idx,
-              kUbBHalf, 0, 1, 1);
+          kMaxBatchSize * kMaxNumVHeads, 1, 1, 16, pto::PadValue::Null>(
+              b_handle + head_index, kUbBHalf, 0, 1, 1);
       // The gate inputs have dedicated UB slots, separate from Q/K scratch.
       CopyGmToUb<float, float, 1, 1, 1, 1, 1, 1, 1, 1,
                  kMaxNumVHeads, 1, 1, 8>(
@@ -2211,9 +1853,9 @@ AICORE PTO_INLINE void Run(
             kUbState, 0, 128, 128);
     mega_gdn_decode_strided_batch_pto::CopyGmToUb<
         bfloat16_t, bfloat16_t, 1, 1, 1, 1, 128, 1, 1, 1,
-        kMaxBatchSize * kMaxConvDim, 1, 1, 128,
+        kMaxBatchSize * kMaxNumVHeads * kHeadDim, 1, 1, 128,
         pto::PadValue::Zero>(
-            z_handle + static_cast<int64_t>(batch_idx) * eff_z_row_stride + head_idx * kHeadDim,
+            z_handle + batch_idx * v_width + head_idx * kHeadDim,
             kUbZHalf, 0, 1, 128);
     if (load_norm_weight) {
       mega_gdn_decode_strided_batch_pto::CopyGmToUb<
@@ -2412,7 +2054,6 @@ AICORE PTO_INLINE void Run(
       pipe_barrier(PIPE_ALL);
     }
 #endif
-  }
   }
   if (defer_norm) {
     // Reuse the state workspace only after every persistent-state DMA drains.
