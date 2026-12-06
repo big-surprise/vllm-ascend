@@ -1531,9 +1531,13 @@ AICORE PTO_INLINE void Run(
        conv_tile += vector_core_count) {
     if (conv_tile != vector_core_idx) {
       // The previous stores follow its vector work. Drain them before MTE2
-      // can overwrite the shared weight and sample buffers.
+      // can overwrite the shared weight and sample buffers, and before PIPE_V
+      // ZeroConvOutput can overwrite kConvOutputHalf when MTE2 is skipped on
+      // an all-inactive padding pair.
       set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
     }
     const int32_t channel_offset = (conv_tile % conv_tile_count) * kHeadDim;
     const int32_t first = (conv_tile / conv_tile_count) * 2;

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib.util
+import re
 import types
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -683,3 +684,57 @@ print("PROBE_JSON:" + json.dumps({
     assert res_shadowed["v2_ready"] is False
     assert res_shadowed["v6_ready"] is False
     assert res_shadowed["routes"]["True"] == {"dispatched": [["v1", 15]], "split_calls": 1}
+
+
+def test_phase1_conv_loop_drains_mte3_to_v_before_all_inactive_padding_pair():
+    """Regression test for Phase-1 conv loop UB write-after-read hazard:
+    When `conv_tile != vector_core_idx` and the new pair has `!(first_active || second_active)`
+    (e.g., two trailing ACLGraph padding rows `(-1, 0)` in bucket B=16..20, or an odd-B trailing
+    single padding row), the `if (first_active || second_active)` MTE2 prefetch block is skipped.
+    Without an explicit `PIPE_MTE3 -> PIPE_V` barrier at loop entry, `ZeroConvOutput` (`PIPE_V`)
+    immediately zeroes `kConvBuffer0 + kConvOutputHalf` while the previous tile's asynchronous
+    `StoreConvBatch` (`PIPE_MTE3`) is still DMA-reading `kConvBuffer0 + kConvOutputHalf` to HBM.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    kernel_hdr = (
+        repo_root
+        / "csrc"
+        / "attention"
+        / "mega_gdn_decode_strided_batch_v2"
+        / "op_kernel"
+        / "mega_gdn_decode_strided_batch_v2_pto_kernel.h"
+    ).read_text()
+
+    start = kernel_hdr.index("for (int32_t conv_tile = vector_core_idx; conv_tile < conv_task_count;")
+    end = kernel_hdr.index("mega_gdn_decode_strided_batch_v2_pto::SyncAllAiv();", start)
+    phase1_loop = kernel_hdr[start:end]
+
+    guard_start = phase1_loop.index("if (conv_tile != vector_core_idx)")
+    guard_open = phase1_loop.index("{", guard_start)
+    depth = 0
+    guard_close = guard_open
+    for idx in range(guard_open, len(phase1_loop)):
+        if phase1_loop[idx] == "{":
+            depth += 1
+        elif phase1_loop[idx] == "}":
+            depth -= 1
+            if depth == 0:
+                guard_close = idx
+                break
+    loop_carry_guard = phase1_loop[guard_open : guard_close + 1]
+
+    # Must drain BOTH MTE3->MTE2 (for active prefetch) AND MTE3->V (for all-inactive ZeroConvOutput)
+    mte3_to_mte2 = re.findall(
+        r"(set_flag|wait_flag)\s*\(\s*PIPE_MTE3\s*,\s*PIPE_MTE2\s*,\s*(EVENT_ID\d+)\s*\)",
+        loop_carry_guard,
+    )
+    mte3_to_v = re.findall(
+        r"(set_flag|wait_flag)\s*\(\s*PIPE_MTE3\s*,\s*PIPE_V\s*,\s*(EVENT_ID\d+)\s*\)",
+        loop_carry_guard,
+    )
+    assert len(mte3_to_mte2) == 2 and mte3_to_mte2[0][0] == "set_flag" and mte3_to_mte2[1][0] == "wait_flag"
+    assert mte3_to_mte2[0][1] == mte3_to_mte2[1][1]
+    assert len(mte3_to_v) == 2 and mte3_to_v[0][0] == "set_flag" and mte3_to_v[1][0] == "wait_flag", (
+        f"Missing 1:1 PIPE_MTE3->PIPE_V drain before ZeroConvOutput in Phase-1 loop guard: {loop_carry_guard}"
+    )
+    assert mte3_to_v[0][1] == mte3_to_v[1][1]
