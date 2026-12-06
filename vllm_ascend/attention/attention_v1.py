@@ -113,7 +113,14 @@ class AscendAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
+        eff_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
+        if not eff_layout:
+            try:
+                from vllm.v1.attention.backends.utils import get_kv_cache_layout
+                eff_layout = get_kv_cache_layout()
+            except Exception:
+                eff_layout = None
+        if eff_layout in ("LBHNC", "HND"):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
@@ -564,7 +571,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-        self.kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
+        eff_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
+        if not eff_layout:
+            try:
+                from vllm.v1.attention.backends.utils import get_kv_cache_layout
+                eff_layout = get_kv_cache_layout()
+            except Exception:
+                eff_layout = None
+        self.kv_cache_layout = eff_layout
         self.use_bnsd_kv_cache = self.kv_cache_layout in ("LBHNC", "HND")
 
         assert self.num_heads % self.num_kv_heads == 0
