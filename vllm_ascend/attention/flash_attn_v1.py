@@ -330,7 +330,9 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # wrapper, and can segfault during graph warmup on some builds. Keep
         # it opt-in: when disabled, forward_impl uses the regular op and
         # copies its result into the preallocated output buffer.
-        if get_ascend_config().ascend_fusion_config.enable_flash_attn_out:
+        fusion_cfg = get_ascend_config().ascend_fusion_config
+        self._flash_attn_out_decode_only = fusion_cfg.enable_flash_attn_out_decode_only
+        if fusion_cfg.enable_flash_attn_out:
             self._flash_attn_out_op = get_flash_attn_out_op()
         else:
             self._flash_attn_out_op = None
@@ -535,6 +537,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         direct_output = output[:num_tokens]
         use_direct_output = (
             self._flash_attn_out_op is not None
+            and (not self._flash_attn_out_decode_only or max_seqlen_q == 1)
             and direct_output.is_contiguous()
             and direct_output.dtype == query.dtype
             and direct_output.device == query.device
