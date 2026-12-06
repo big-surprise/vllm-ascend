@@ -54,6 +54,11 @@ public:
         this->Attr("convSlotStride").AttrType(REQUIRED).Int();
         this->Attr("ssmSlotStride").AttrType(REQUIRED).Int();
         this->Attr("flaSsmStateLayout").AttrType(OPTIONAL).Bool(false);
+        this->Attr("qkvRowStride").AttrType(OPTIONAL).Int(0);
+        this->Attr("zRowStride").AttrType(OPTIONAL).Int(0);
+        this->Attr("bRowStride").AttrType(OPTIONAL).Int(0);
+        this->Attr("aRowStride").AttrType(OPTIONAL).Int(0);
+        this->Attr("enableDoubleBuf").AttrType(OPTIONAL).Bool(false);
 
         this->Output("convOut")
             .ParamType(REQUIRED)

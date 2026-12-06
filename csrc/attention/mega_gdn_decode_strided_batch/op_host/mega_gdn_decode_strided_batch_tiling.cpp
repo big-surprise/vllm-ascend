@@ -27,42 +27,94 @@ static ge::graphStatus Tiling(gert::TilingContext* ctx) {
   const auto* conv_stride = attrs->GetAttrPointer<int64_t>(1);
   const auto* ssm_stride = attrs->GetAttrPointer<int64_t>(2);
   const auto* fla = attrs->GetAttrPointer<bool>(3);
+  const auto* qkv_stride_attr = attrs->GetAttrPointer<int64_t>(4);
+  const auto* z_stride_attr = attrs->GetAttrPointer<int64_t>(5);
+  const auto* b_stride_attr = attrs->GetAttrPointer<int64_t>(6);
+  const auto* a_stride_attr = attrs->GetAttrPointer<int64_t>(7);
+  const auto* dbl_buf_attr = attrs->GetAttrPointer<bool>(8);
   if (!slots || !conv_stride || !ssm_stride || !fla) return ge::GRAPH_FAILED;
-  constexpr std::array<ge::DataType,12> types = {ge::DT_BF16,ge::DT_BF16,ge::DT_BF16,ge::DT_BF16,
-    ge::DT_BF16,ge::DT_BF16,ge::DT_FLOAT,ge::DT_FLOAT,ge::DT_FLOAT,ge::DT_INT32,ge::DT_INT32,ge::DT_BF16};
-  for (size_t i=0;i<types.size();++i) {
-    if (!ctx->GetInputShape(i) || !ctx->GetInputDesc(i) || ctx->GetInputDesc(i)->GetDataType()!=types[i]) return ge::GRAPH_FAILED;
+  constexpr std::array<ge::DataType, 12> types = {
+      ge::DT_BF16, ge::DT_BF16,  ge::DT_BF16,  ge::DT_BF16,  ge::DT_BF16,  ge::DT_BF16,
+      ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_INT32, ge::DT_INT32, ge::DT_BF16};
+  for (size_t i = 0; i < types.size(); ++i) {
+    if (!ctx->GetInputShape(i) || !ctx->GetInputDesc(i) || ctx->GetInputDesc(i)->GetDataType() != types[i]) {
+      return ge::GRAPH_FAILED;
+    }
   }
+  const auto& conv_w = ctx->GetInputShape(4)->GetStorageShape();
+  const auto& a_log = ctx->GetInputShape(6)->GetStorageShape();
+  const auto& read_idx = ctx->GetInputShape(9)->GetStorageShape();
+  if (conv_w.GetDimNum() != 2 || conv_w.GetDim(0) != 4 || a_log.GetDimNum() != 1 || read_idx.GetDimNum() != 1) {
+    return ge::GRAPH_FAILED;
+  }
+  const int64_t batch = read_idx.GetDim(0);
+  const int64_t c = conv_w.GetDim(1);
+  const int64_t nv = a_log.GetDim(0);
+  if (batch < 1 || batch > 64) return ge::GRAPH_FAILED;
+  const int64_t qk = c - nv * 128;
+  if (qk < 256 || qk % 256) return ge::GRAPH_FAILED;
+  const int64_t nk = qk / 256;
+  if (nk < 1 || nk > 16 || (nk & (nk - 1)) || nv % nk || nv / nk < 1 || nv / nk > 4) return ge::GRAPH_FAILED;
+
+  const int64_t qkv_s = (qkv_stride_attr && *qkv_stride_attr > 0) ? *qkv_stride_attr : c;
+  const int64_t z_s = (z_stride_attr && *z_stride_attr > 0) ? *z_stride_attr : (nv * 128);
+  const int64_t b_s = (b_stride_attr && *b_stride_attr > 0) ? *b_stride_attr : nv;
+  const int64_t a_s = (a_stride_attr && *a_stride_attr > 0) ? *a_stride_attr : nv;
+  const bool dbl_buf = (dbl_buf_attr != nullptr) && *dbl_buf_attr;
+
   const auto& q = ctx->GetInputShape(0)->GetStorageShape();
   const auto& z = ctx->GetInputShape(1)->GetStorageShape();
-  if (q.GetDimNum()!=2 || (q.GetDim(0)<1 || q.GetDim(0)>64) || z.GetDimNum()!=3 || z.GetDim(0)!=q.GetDim(0) || z.GetDim(2)!=128) return ge::GRAPH_FAILED;
-  const int64_t batch=q.GetDim(0), nv=z.GetDim(1), c=q.GetDim(1), qk=c-nv*128;
-  if (qk<256 || qk%256) return ge::GRAPH_FAILED;
-  const int64_t nk=qk/256;
-  if (nk<1 || nk>16 || (nk&(nk-1)) || nv%nk || nv/nk<1 || nv/nk>4) return ge::GRAPH_FAILED;
-  const auto& conv=ctx->GetInputShape(5)->GetStorageShape();
-  const auto& ssm=ctx->GetInputShape(8)->GetStorageShape();
-  if (conv.GetDimNum()!=1 || ssm.GetDimNum()!=1 ||
-      !Fits(*slots,*conv_stride,3*c,2,conv.GetDim(0)) || !Fits(*slots,*ssm_stride,nv*128*128,4,ssm.GetDim(0)) ||
-      !Shape(ctx->GetInputShape(2)->GetStorageShape(),{batch,nv}) || !Shape(ctx->GetInputShape(3)->GetStorageShape(),{batch,nv}) ||
-      !Shape(ctx->GetInputShape(4)->GetStorageShape(),{4,c}) || !Shape(ctx->GetInputShape(6)->GetStorageShape(),{nv}) ||
-      !Shape(ctx->GetInputShape(7)->GetStorageShape(),{nv}) || !Shape(ctx->GetInputShape(9)->GetStorageShape(),{batch}) ||
-      !Shape(ctx->GetInputShape(10)->GetStorageShape(),{batch}) || !Shape(ctx->GetInputShape(11)->GetStorageShape(),{128})) return ge::GRAPH_FAILED;
-  auto platform=platform_ascendc::PlatformAscendC(ctx->GetPlatformInfo());
-  if (platform.GetSocVersion()!=platform_ascendc::SocVersion::ASCEND950) return ge::GRAPH_FAILED;
-  uint64_t ub=0; platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB,ub);
-  if (ub<178688) return ge::GRAPH_FAILED;
+  const auto& b_sh = ctx->GetInputShape(2)->GetStorageShape();
+  const auto& a_sh = ctx->GetInputShape(3)->GetStorageShape();
+  const bool q_ok = (q.GetDimNum() == 2 && Shape(q, {batch, c}) && qkv_s == c) ||
+                    (q.GetDimNum() == 1 && Fits(batch, qkv_s, c, 2, q.GetDim(0)));
+  const bool z_ok = (z.GetDimNum() == 3 && Shape(z, {batch, nv, 128}) && z_s == nv * 128) ||
+                    (z.GetDimNum() == 1 && Fits(batch, z_s, nv * 128, 2, z.GetDim(0)));
+  const bool b_ok = (b_sh.GetDimNum() == 2 && Shape(b_sh, {batch, nv}) && b_s == nv) ||
+                    (b_sh.GetDimNum() == 1 && Fits(batch, b_s, nv, 2, b_sh.GetDim(0)));
+  const bool a_ok = (a_sh.GetDimNum() == 2 && Shape(a_sh, {batch, nv}) && a_s == nv) ||
+                    (a_sh.GetDimNum() == 1 && Fits(batch, a_s, nv, 2, a_sh.GetDim(0)));
+  if (!q_ok || !z_ok || !b_ok || !a_ok) return ge::GRAPH_FAILED;
+
+  const auto& conv = ctx->GetInputShape(5)->GetStorageShape();
+  const auto& ssm = ctx->GetInputShape(8)->GetStorageShape();
+  if (conv.GetDimNum() != 1 || ssm.GetDimNum() != 1 || !Fits(*slots, *conv_stride, 3 * c, 2, conv.GetDim(0)) ||
+      !Fits(*slots, *ssm_stride, nv * 128 * 128, 4, ssm.GetDim(0)) ||
+      !Shape(ctx->GetInputShape(7)->GetStorageShape(), {nv}) ||
+      !Shape(ctx->GetInputShape(10)->GetStorageShape(), {batch}) ||
+      !Shape(ctx->GetInputShape(11)->GetStorageShape(), {128})) {
+    return ge::GRAPH_FAILED;
+  }
+  auto platform = platform_ascendc::PlatformAscendC(ctx->GetPlatformInfo());
+  if (platform.GetSocVersion() != platform_ascendc::SocVersion::ASCEND950) return ge::GRAPH_FAILED;
+  uint64_t ub = 0;
+  platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
+  if (ub < 178688) return ge::GRAPH_FAILED;
+
   MegaGdnDecodeStridedBatchTilingData data;
-  data.set_batch_size(batch);data.set_num_k_heads(nk); data.set_num_v_heads(nv);data.set_num_slots(*slots);
-  data.set_conv_slot_stride(*conv_stride);data.set_ssm_slot_stride(*ssm_stride);
-  data.SaveToBuffer(ctx->GetRawTilingData()->GetData(),ctx->GetRawTilingData()->GetCapacity());
+  data.set_batch_size(batch);
+  data.set_num_k_heads(nk);
+  data.set_num_v_heads(nv);
+  data.set_num_slots(*slots);
+  data.set_conv_slot_stride(*conv_stride);
+  data.set_ssm_slot_stride(*ssm_stride);
+  data.set_qkv_row_stride(qkv_s);
+  data.set_z_row_stride(z_s);
+  data.set_b_row_stride(b_s);
+  data.set_a_row_stride(a_s);
+  data.SaveToBuffer(ctx->GetRawTilingData()->GetData(), ctx->GetRawTilingData()->GetCapacity());
   ctx->GetRawTilingData()->SetDataSize(data.GetDataSize());
-  ctx->SetTilingKey((batch==1?2:1)+(*fla?0:10));
-  const uint32_t block_dim = std::min<uint32_t>(std::max<int64_t>((c/128)*((batch+1)/2),batch*nv),platform.GetCoreNumAiv());
+  if (dbl_buf && batch > 1 && !(*fla)) {
+    ctx->SetTilingKey(21);
+  } else {
+    ctx->SetTilingKey((batch == 1 ? 2 : 1) + (*fla ? 0 : 10));
+  }
+  const uint32_t block_dim =
+      std::min<uint32_t>(std::max<int64_t>((c / 128) * ((batch + 1) / 2), batch * nv), platform.GetCoreNumAiv());
   if (block_dim == 0 || (batch * nv + block_dim - 1) / block_dim > 64) return ge::GRAPH_FAILED;
   ctx->SetBlockDim(block_dim);
-  if (ctx->SetScheduleMode(1)!=ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
-  ctx->GetWorkspaceSizes(1)[0]=platform.GetLibApiWorkSpaceSize();
+  if (ctx->SetScheduleMode(1) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
+  ctx->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize();
   return ge::GRAPH_SUCCESS;
 }
 IMPL_OP_OPTILING(MegaGdnDecodeStridedBatch).Tiling(Tiling);

@@ -4,14 +4,15 @@
 """Non-speculative GDN decode using xLLM's MegaGdnDecode ACLNN operator."""
 
 import math
+from functools import lru_cache
 from importlib import import_module
+from pathlib import Path
 
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
-
 from vllm_ascend.ops.triton.fla.split_gdn_projection import split_gdn_projection
 from vllm_ascend.utils import bootstrap_custom_op_env, get_weight_prefetch_method, is_950
 
@@ -23,6 +24,27 @@ MAX_CACHE_SLOTS = 1024
 STATE_IO_BLOCK = 1024
 NORM_EPS = 1e-6
 logger = init_logger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _mega_gdn_v6_op_json_ready() -> bool:
+    cfg_path = (
+        Path(__file__).resolve().parents[1]
+        / "_cann_ops_custom"
+        / "vendors"
+        / "custom_transformer"
+        / "op_impl"
+        / "ai_core"
+        / "tbe"
+        / "kernel"
+        / "config"
+        / "ascend950"
+        / "mega_gdn_decode_strided_batch.json"
+    )
+    try:
+        return cfg_path.is_file() and '"qkvRowStride"' in cfg_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
 
 
 def mega_gdn_decode_enabled() -> bool:
@@ -51,6 +73,21 @@ def _mega_gdn_single_launch_max_batch(layer) -> int:
     return MAX_BATCH_SIZE
 
 
+def _mega_gdn_v6_fastpath_enabled(layer) -> bool:
+    ready = getattr(layer, "_mega_gdn_v6_fastpath_ready", None)
+    if ready is None:
+        ready = getattr(layer, "_mega_gdn_strided_batch_ready", False)
+    if not ready:
+        return False
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    try:
+        fusion_cfg = get_ascend_config().ascend_fusion_config
+    except RuntimeError:
+        return False
+    return bool(getattr(fusion_cfg, "enable_mega_gdn_v6_fastpath", False)) and is_950()
+
+
 def _mega_gdn_effective_max_batch(layer) -> int:
     if not getattr(layer, "_mega_gdn_strided_batch_ready", False):
         return MAX_BATCH_SIZE
@@ -64,6 +101,29 @@ def _mega_gdn_effective_max_batch(layer) -> int:
     if fusion_cfg.fusion_ops_mega_gdn_chunked_batch:
         return max(single_limit, int(fusion_cfg.mega_gdn_max_batch_size))
     return single_limit
+
+
+def _has_valid_row_strided_inputs(
+    qkv: torch.Tensor, z: torch.Tensor, b: torch.Tensor, a: torch.Tensor
+) -> bool:
+    batch, channels = qkv.shape
+    nv = b.shape[1]
+    if (
+        qkv.stride(-1) != 1
+        or z.stride(-1) != 1
+        or z.stride(-2) != HEAD_DIM
+        or b.stride(-1) != 1
+        or a.stride(-1) != 1
+    ):
+        return False
+    if batch > 1 and (
+        qkv.stride(0) < channels
+        or z.stride(0) < nv * HEAD_DIM
+        or b.stride(0) < nv
+        or a.stride(0) < nv
+    ):
+        return False
+    return True
 
 
 @torch.no_grad()
@@ -84,6 +144,13 @@ def prepare_mega_gdn_weights(layer: torch.nn.Module) -> None:
         layer._mega_gdn_strided_batch_ready = (
             hasattr(torch.ops._C_ascend, "has_mega_gdn_decode_strided_batch")
             and torch.ops._C_ascend.has_mega_gdn_decode_strided_batch()
+        )
+        _mega_gdn_v6_op_json_ready.cache_clear()
+        layer._mega_gdn_v6_fastpath_ready = (
+            layer._mega_gdn_strided_batch_ready
+            and hasattr(torch.ops._C_ascend, "has_mega_gdn_decode_v6_fastpath")
+            and torch.ops._C_ascend.has_mega_gdn_decode_v6_fastpath()
+            and _mega_gdn_v6_op_json_ready()
         )
     source = layer.dt_bias.detach().float().contiguous()
     name = "_mega_gdn_dt_bias"
@@ -209,6 +276,7 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
     indices = metadata.non_spec_state_indices_tensor[:batch]
     native_op = None
     single_limit = _mega_gdn_single_launch_max_batch(layer)
+    v6_fastpath = _mega_gdn_v6_fastpath_enabled(layer)
     if batch > single_limit and getattr(layer, "_mega_gdn_strided_batch_ready", False):
         logger.info_once(
             "Using chunked MegaGdnDecodeStridedBatch (chunk=%d) for B>%d without state gather/scatter.",
@@ -230,29 +298,50 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
         for chunk_idx in range(num_chunks):
             cur = (batch - start + (num_chunks - chunk_idx) - 1) // (num_chunks - chunk_idx)
             end = start + cur
-            torch.ops._C_ascend.mega_gdn_decode_strided_batch(
-                qkv_c[start:end],
-                z_c[start:end],
-                b_c[start:end],
-                a_c[start:end],
-                conv_w,
-                conv,
-                a_log,
-                layer._mega_gdn_dt_bias,
-                ssm,
-                index_arg[start:end],
-                index_arg[start:end],
-                norm_w,
-                conv_out[:cur],
-                output[start:end],
-                False,
-            )
+            if v6_fastpath:
+                torch.ops._C_ascend.mega_gdn_decode_strided_batch(
+                    qkv_c[start:end],
+                    z_c[start:end],
+                    b_c[start:end],
+                    a_c[start:end],
+                    conv_w,
+                    conv,
+                    a_log,
+                    layer._mega_gdn_dt_bias,
+                    ssm,
+                    index_arg[start:end],
+                    index_arg[start:end],
+                    norm_w,
+                    conv_out[:cur],
+                    output[start:end],
+                    False,
+                    cur > 1,
+                )
+            else:
+                torch.ops._C_ascend.mega_gdn_decode_strided_batch(
+                    qkv_c[start:end],
+                    z_c[start:end],
+                    b_c[start:end],
+                    a_c[start:end],
+                    conv_w,
+                    conv,
+                    a_log,
+                    layer._mega_gdn_dt_bias,
+                    ssm,
+                    index_arg[start:end],
+                    index_arg[start:end],
+                    norm_w,
+                    conv_out[:cur],
+                    output[start:end],
+                    False,
+                )
             start = end
         return
     if 1 <= batch <= single_limit and getattr(layer, "_mega_gdn_strided_batch_ready", False):
         logger.info_once(
-            "Using MegaGdnDecodeStridedBatch for B1-%d without state gather/scatter.",
+            "Using MegaGdnDecodeStridedBatch for B1-%d without state gather/scatter (v6_fastpath=%s).",
             single_limit,
+            v6_fastpath,
         )
         native_op = torch.ops._C_ascend.mega_gdn_decode_strided_batch
     elif batch == 1 and getattr(layer, "_mega_gdn_strided_ready", False):
@@ -260,7 +349,31 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
         native_op = torch.ops._C_ascend.mega_gdn_decode_strided
     if native_op is not None:
         index_arg = indices.to(torch.int32).contiguous()
-        conv_out = torch.empty_like(qkv, memory_format=torch.contiguous_format)
+        conv_out = torch.empty(qkv.shape, dtype=qkv.dtype, device=qkv.device)
+        if v6_fastpath and native_op is torch.ops._C_ascend.mega_gdn_decode_strided_batch:
+            if _has_valid_row_strided_inputs(qkv, z, b, a):
+                qkv_in, z_in, b_in, a_in = qkv, z, b, a
+            else:
+                qkv_in, z_in, b_in, a_in = qkv.contiguous(), z.contiguous(), b.contiguous(), a.contiguous()
+            native_op(
+                qkv_in,
+                z_in,
+                b_in,
+                a_in,
+                conv_weight.contiguous(),
+                conv,
+                layer.A_log.contiguous(),
+                layer._mega_gdn_dt_bias,
+                ssm,
+                index_arg,
+                index_arg,
+                layer.norm.weight.contiguous(),
+                conv_out,
+                output[:batch],
+                False,
+                batch > 1,
+            )
+            return
         native_op(
             qkv.contiguous(),
             z.contiguous(),
@@ -282,8 +395,8 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
     compact = not (conv.is_contiguous() and ssm.is_contiguous() and conv.shape[0] <= MAX_CACHE_SLOTS)
     logger.info_once("Using MegaGdnDecode for non-speculative pure decode (compact state cache: %s).", compact)
     if compact:
-        conv_arg = torch.empty((batch, *conv.shape[1:]), dtype=conv.dtype, device=conv.device)
-        ssm_arg = torch.empty((batch, *ssm.shape[1:]), dtype=ssm.dtype, device=ssm.device)
+        conv_arg = torch.empty((batch, *conv.shape[1:]), dtype=conv.dtype, device=qkv.device)
+        ssm_arg = torch.empty((batch, *ssm.shape[1:]), dtype=ssm.dtype, device=qkv.device)
         index_arg = torch.empty(batch, dtype=torch.int32, device=qkv.device)
         conv_size, ssm_size = math.prod(conv.shape[1:]), math.prod(ssm.shape[1:])
         grid = (triton.cdiv(max(conv_size, ssm_size), STATE_IO_BLOCK), batch)
@@ -306,7 +419,7 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
     else:
         conv_arg, ssm_arg = conv, ssm
         index_arg = indices.to(torch.int32).contiguous()
-    conv_out = torch.empty_like(qkv, memory_format=torch.contiguous_format)
+    conv_out = torch.empty(qkv.shape, dtype=qkv.dtype, device=qkv.device)
     torch.ops._C_ascend.mega_gdn_decode(
         qkv.contiguous(),
         z.contiguous(),
@@ -364,6 +477,8 @@ def ascend_gdn_core_with_norm(
     else:
         flat = output.reshape(-1, output.shape[-1])
         z_flat = z.reshape(-1, z.shape[-1])
+        if not z_flat.is_contiguous():
+            z_flat = z_flat.contiguous()
         if ratio > 0:
             result = torch.ops.vllm.prefetch_gated_norm(
                 flat,
@@ -395,6 +510,48 @@ direct_register_custom_op(
 )
 
 
+def _can_use_strided_projection_views(
+    layer, qkvz: torch.Tensor, ba: torch.Tensor, qkv_dim: int, z_dim: int, layer_name: str
+) -> bool:
+    if not _mega_gdn_v6_fastpath_enabled(layer):
+        return False
+    num_tokens = qkvz.shape[0]
+    single_limit = _mega_gdn_single_launch_max_batch(layer)
+    if not (1 <= num_tokens <= single_limit):
+        return False
+    if qkvz.ndim != 2 or ba.ndim != 2 or ba.shape[0] != num_tokens:
+        return False
+    if qkvz.stride(-1) != 1 or ba.stride(-1) != 1:
+        return False
+    ba_half = ba.shape[-1] // 2
+    if (
+        ba_half <= 0
+        or qkvz.shape[-1] != qkv_dim + z_dim
+        or ba.shape[-1] != 2 * ba_half
+        or z_dim % layer.head_v_dim != 0
+    ):
+        return False
+    if num_tokens > 1 and (qkvz.stride(0) < qkv_dim + z_dim or ba.stride(0) < 2 * ba_half):
+        return False
+    try:
+        attn_metadata = get_forward_context().attn_metadata
+        if isinstance(attn_metadata, dict):
+            attn_metadata = attn_metadata.get(getattr(layer, "prefix", layer_name))
+    except Exception:
+        attn_metadata = None
+    if attn_metadata is None:
+        return False
+    num_actual = getattr(attn_metadata, "num_actual_tokens", num_tokens)
+    return (
+        getattr(layer, "num_spec", 0) == 0
+        and getattr(attn_metadata, "num_prefills", 0) == 0
+        and getattr(attn_metadata, "num_spec_decodes", 0) == 0
+        and getattr(attn_metadata, "spec_sequence_masks", None) is None
+        and getattr(attn_metadata, "num_decodes", 0) > 0
+        and 1 <= num_actual <= single_limit
+    )
+
+
 def ascend_gdn_core_with_projection(
     qkvz: torch.Tensor, ba: torch.Tensor, output: torch.Tensor, layer_name: str
 ) -> None:
@@ -407,7 +564,14 @@ def ascend_gdn_core_with_projection(
     layer = get_forward_context().no_compile_layers[layer_name]
     qkv_dim = (2 * layer.key_dim + layer.value_dim) // layer.tp_size
     z_dim = layer.value_dim // layer.tp_size
-    qkv, z, b, a = split_gdn_projection(qkvz, ba, qkv_dim, z_dim, layer.head_v_dim)
+    if _can_use_strided_projection_views(layer, qkvz, ba, qkv_dim, z_dim, layer_name):
+        ba_half = ba.shape[-1] // 2
+        qkv = qkvz.narrow(-1, 0, qkv_dim)
+        z = qkvz.narrow(-1, qkv_dim, z_dim).view(qkvz.shape[0], z_dim // layer.head_v_dim, layer.head_v_dim)
+        b = ba.narrow(-1, 0, ba_half)
+        a = ba.narrow(-1, ba_half, ba_half)
+    else:
+        qkv, z, b, a = split_gdn_projection(qkvz, ba, qkv_dim, z_dim, layer.head_v_dim)
     ascend_gdn_core_with_norm(qkv, z, b, a, output, layer_name)
 
 
