@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-"""Out-of-place NPU all-reduce fast path on top of an existing process group.
+"""Direct NPU all-reduce on top of an existing process group.
 
 Why this exists
 ---------------
@@ -85,6 +85,15 @@ the shapes, so every replay of a given graph takes the same branch. Note the
 consequence for :meth:`summary`: a captured call is counted once, at capture,
 not once per replay.
 
+Prefetch event sharing
+----------------------
+When ``share_allreduce_prefetch_event`` is set, :meth:`all_reduce` may be
+called with a ``before_wait`` callback: the producer event is recorded once
+and shared by the collective and prefetch streams instead of each stream
+waiting on the producer separately. The receive buffer can stay in place
+(``inplace=True``) for callers that only need the ordering, in which case the
+payload ceiling is enforced by the caller with :meth:`within_size_budget`.
+
 Safety nets
 -----------
 * Construction is best-effort: :meth:`HcclOutOfPlaceAllReduce.build` returns
@@ -100,6 +109,7 @@ Safety nets
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -174,7 +184,7 @@ def _tensor_in_base_format(tensor: torch.Tensor) -> bool:
 
 
 class HcclOutOfPlaceAllReduce:
-    """Direct ``HcclAllReduce`` with a fresh receive buffer per call.
+    """Direct ``HcclAllReduce`` with an optional in-place receive buffer.
 
     The communicator handle and collective stream are borrowed from the
     process group; this object never destroys them.
@@ -191,13 +201,16 @@ class HcclOutOfPlaceAllReduce:
         comm_handle: int,
         coll_stream: torch.npu.Stream,
         device: torch.device,
-        max_bytes: int | None,
+        max_bytes: int | None = _MIB,
+        *,
+        share_prefetch_event: bool = False,
     ) -> None:
         self._lib = hccl_lib
         self._comm = comm_handle
         self._coll_stream = coll_stream
         self.device = device
         self._max_bytes = max_bytes
+        self._share_prefetch_event = share_prefetch_event
 
         # Routing telemetry. ~1 us of Python per call, which is why it is
         # only affordable off the replay path: decode all-reduces are issued
@@ -230,11 +243,14 @@ class HcclOutOfPlaceAllReduce:
         device: Any,
         rank_in_group: int,
         max_bytes: int | None = _MIB,
+        *,
+        share_prefetch_event: bool = False,
     ) -> HcclOutOfPlaceAllReduce | None:
         """Create the fast path, or return ``None`` when unavailable.
 
         ``max_bytes`` is the per-call payload ceiling; see the class docstring.
         """
+
         device = _normalize_device(device)
 
         try:
@@ -250,7 +266,7 @@ class HcclOutOfPlaceAllReduce:
             get_stream_id = getattr(backend, "_get_stream_id", None)
         if missing or not callable(get_stream_id):
             logger.warning_once(
-                "allreduce_outplace stays disabled: this torch_npu build lacks "
+                "Direct HCCL all-reduce stays disabled: this torch_npu build lacks "
                 "ProcessGroupHCCL accessors (missing: %s, stream accessor: %s).",
                 tuple(missing) if missing else "none",
                 "yes" if callable(get_stream_id) else "no",
@@ -292,12 +308,20 @@ class HcclOutOfPlaceAllReduce:
             return None
 
         logger.info_once(
-            "Out-of-place NPU all-reduce fast path is ON for payloads <= %s "
-            "(borrowed ProcessGroupHCCL communicator, dedicated collective stream); "
+            "Direct NPU all-reduce is available for payloads <= %s "
+            "(borrowed ProcessGroupHCCL communicator, dedicated collective stream%s); "
             "larger collectives stay on the default in-place path.",
             format_bytes(max_bytes),
+            ", sharing the producer event with prefetch" if share_prefetch_event else "",
         )
-        return cls(hccl_lib, comm_handle, coll_stream, device, max_bytes)
+        return cls(
+            hccl_lib,
+            comm_handle,
+            coll_stream,
+            device,
+            max_bytes,
+            share_prefetch_event=share_prefetch_event,
+        )
 
     # ------------------------------------------------------------------ #
     # eligibility
@@ -317,6 +341,19 @@ class HcclOutOfPlaceAllReduce:
             and tensor.dtype in _FAST_DTYPES
             and _tensor_in_base_format(tensor)
         )
+
+    def within_size_budget(self, tensor: torch.Tensor) -> bool:
+        """Pure payload-size gate, without any hardware/NPU probe.
+
+        Callers that have already run :meth:`accepts` (e.g. the prefetch
+        path, whose eligibility is patched in tests on CPU) use this to
+        apply the same per-call ceiling without re-probing the format.
+        """
+        if self._max_bytes is None:
+            return True
+        if self._max_bytes == 0:
+            return False
+        return _payload_bytes(tensor) <= self._max_bytes
 
     def should_use(self, tensor: torch.Tensor) -> bool:
         """Full routing decision: eligible *and* within ``max_bytes``.
@@ -419,39 +456,52 @@ class HcclOutOfPlaceAllReduce:
     # ------------------------------------------------------------------ #
     # collective
     # ------------------------------------------------------------------ #
-    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Reduce-sum ``tensor`` across the group into a *new* tensor.
+    def all_reduce(
+        self,
+        tensor: torch.Tensor,
+        *,
+        before_wait: Callable[[torch.npu.Event | None], None] | None = None,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        """Reduce-sum across the group, preserving the requested buffer semantics.
 
-        Callers must have taken :meth:`should_use` as the decision; this
-        method only executes. It re-checks the ceiling anyway (one integer
-        multiply) so a future refactor cannot silently route an oversized
-        collective here, which is the exact regression the gate exists to
-        prevent.
+        Out-of-place calls re-check the payload ceiling (one integer multiply)
+        so a future refactor cannot silently route an oversized collective
+        here, which is the exact regression the gate exists to prevent.
+        In-place prefetch calls allocate no fresh buffer and are gated by the
+        caller instead via :meth:`within_size_budget`.
         """
         if self._comm is None:
             raise RuntimeError("HcclOutOfPlaceAllReduce already shut down")
 
         num_bytes = _payload_bytes(tensor)
-        if self._max_bytes is not None and num_bytes > self._max_bytes:
+        if not inplace and self._max_bytes is not None and num_bytes > self._max_bytes:
             raise RuntimeError(
                 f"all_reduce called with {format_bytes(num_bytes)}, above the "
                 f"{format_bytes(self._max_bytes)} fast-path ceiling"
             )
 
-        out = torch.empty_like(tensor)
+        out = tensor if inplace else torch.empty_like(tensor)
         if tensor.numel() == 0:
+            if before_wait is not None:
+                before_wait(None)
             return out
 
         with torch.npu.device(self.device):
             compute_stream = torch.npu.current_stream(self.device)
+            ready = None
             if compute_stream != self._coll_stream:
-                # Order the collective after everything already queued by
-                # the caller, and the caller after the collective.
-                self._coll_stream.wait_stream(compute_stream)
+                if before_wait is not None and self._share_prefetch_event:
+                    # Both streams start from the same producer boundary.
+                    ready = compute_stream.record_event()
+                    self._coll_stream.wait_event(ready)
+                else:
+                    self._coll_stream.wait_stream(compute_stream)
             # Pin both buffers against the caching allocator until the
             # collective stream is done with them.
             tensor.record_stream(self._coll_stream)
-            out.record_stream(self._coll_stream)
+            if out is not tensor:
+                out.record_stream(self._coll_stream)
 
             # Read ``npu_stream`` at call time, after the event/allocator
             # work above: the torch_npu getter drains the host task queue
@@ -466,8 +516,22 @@ class HcclOutOfPlaceAllReduce:
                 hcclComm_t(self._comm),
                 aclrtStream_t(self._coll_stream.npu_stream),
             )
-            if compute_stream != self._coll_stream:
-                compute_stream.wait_stream(self._coll_stream)
+            if compute_stream != self._coll_stream and before_wait is not None:
+                # Keep the collective completion notification ahead of the
+                # prefetch notification while sharing the producer event.
+                collective_done = torch.npu.Event()
+                collective_done.record(self._coll_stream)
+                try:
+                    before_wait(ready)
+                finally:
+                    compute_stream.wait_event(collective_done)
+            else:
+                try:
+                    if before_wait is not None:
+                        before_wait(ready)
+                finally:
+                    if compute_stream != self._coll_stream:
+                        compute_stream.wait_stream(self._coll_stream)
         return out
 
     # ------------------------------------------------------------------ #

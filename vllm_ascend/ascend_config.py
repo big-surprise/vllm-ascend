@@ -122,6 +122,9 @@ class AscendCompilationConfig:
     enable_npugraph_ex: bool = True
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
+    qwen27b_notify_ranges: bool = False
+    # Replace graph-tail flag writes with one reset kernel after each V2 replay.
+    batch_super_kernel_tail_reset: bool = False
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
@@ -646,6 +649,8 @@ class AscendConfig:
     # prefill all-reduce (21.6 MiB). 0 routes nothing; a negative value means
     # no ceiling (the old global switch, for A/B).
     allreduce_outplace_max_mb: float = 1.0
+    # Share the producer event between the collective and prefetch streams.
+    share_allreduce_prefetch_event: bool = False
     # Opt in to the CANN ops-transformer Flash Attention backend for A5
     # non-MLA, non-sparse full-attention layers. Validated at backend selection.
     #   --additional-config '{"enable_flash_attn": true}'
@@ -847,6 +852,21 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.ascend_compilation_config.batch_super_kernel_tail_reset:
+            if not (self.ascend_compilation_config.enable_super_kernel and vc.use_v2_model_runner):
+                raise ValueError("batch_super_kernel_tail_reset requires SuperKernel and the V2 model runner")
+        if self.ascend_compilation_config.qwen27b_notify_ranges:
+            text = vc.model_config.hf_text_config
+            layout = ["linear_attention"] * 3 + ["full_attention"]
+            if not (
+                self.ascend_compilation_config.enable_super_kernel
+                and text.model_type == "qwen3_5_text"
+                and text.hidden_size == 5120
+                and list(text.layer_types) == layout * 16
+                and vc.parallel_config.pipeline_parallel_size == 1
+                and vc.speculative_config is None
+            ):
+                raise ValueError("qwen27b_notify_ranges requires Qwen3.5-27B, SuperKernel, PP=1 and no speculation")
         self._validate_ffn_weight_layout(vc)
         engram_config = getattr(vc, "engram_config", None)
         if (

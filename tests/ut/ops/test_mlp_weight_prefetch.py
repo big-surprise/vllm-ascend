@@ -32,8 +32,12 @@ def prefetch_runtime(monkeypatch):
     """Exercise the real custom-op body with CPU tensors and recorded fences."""
     events = []
     requests = []
+    def notify_prefetch(current):
+        assert current is compute
+        events.append("fork")
+
     compute = SimpleNamespace(wait_stream=lambda stream: events.append("join"))
-    stream = SimpleNamespace(wait_stream=lambda current: events.append("fork"))
+    stream = SimpleNamespace(wait_stream=notify_prefetch)
 
     def reduce(x):
         events.append("reduce")
@@ -65,18 +69,148 @@ def test_runtime_token_gate_and_fence_order(prefetch_runtime, tokens, reduce_fir
     actual = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first)
     torch.testing.assert_close(actual, x + 2, rtol=0, atol=0)
     if 0 < tokens < 500:
-        middle = ["reduce", "prefetch"] if reduce_first else ["prefetch", "reduce"]
-        assert events == ["fork", *middle, "join"]
+        assert events == ["reduce", "fork", "prefetch"]
         assert len(requests) == 1
         assert requests[0][0] is weight
-        assert requests[0][1] is (None if reduce_first else x)
+        assert requests[0][1] is None
     else:
         assert events == ["reduce"]
         assert not requests
 
 
+@pytest.mark.parametrize("reduce_first", [False, True])
+def test_hccl_notify_prefetch_notify_hccl_wait(prefetch_runtime, monkeypatch, reduce_first):
+    from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
+
+    events, requests = prefetch_runtime
+    communicator = NPUCommunicator.__new__(NPUCommunicator)
+    communicator.device_group = object()
+    communicator._direct_all_reduce = None
+    group = SimpleNamespace(world_size=2, device_communicator=communicator)
+    monkeypatch.setattr(prefetch.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(prefetch, "get_tp_group", lambda: group)
+
+    class Work:
+        def wait(self):
+            events.append("comm_wait")
+
+    def notify_communication(output, *, group, async_op):
+        assert group is communicator.device_group
+        assert async_op is True
+        events.append("comm_notify")
+        output.add_(2)
+        return Work()
+
+    monkeypatch.setattr(prefetch.torch.distributed, "all_reduce", notify_communication)
+    x = torch.randn(1, 8)
+    expected = x + 2
+    weight = torch.empty(16, 8)
+    actual = prefetch.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert events == ["comm_notify", "fork", "prefetch", "comm_wait"]
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(("outplace", "share_event"), [(True, False), (True, True), (False, True)])
+@pytest.mark.parametrize("prefetch_fails", [False, True])
+def test_all_reduce_and_prefetch_share_producer_event(
+    prefetch_runtime, monkeypatch, outplace, share_event, prefetch_fails
+):
+    from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import HcclOutOfPlaceAllReduce
+    from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
+
+    events, requests = prefetch_runtime
+    producer = prefetch.torch_npu.npu.current_stream()
+    ready = object()
+
+    def record_event():
+        events.append("record")
+        return ready
+
+    producer.record_event = record_event
+
+    recorded_events = []
+
+    class CompletionEvent:
+        def record(self, stream):
+            assert stream is collective
+            recorded_events.append(self)
+            events.append("comm_record")
+
+    def wait_done(event):
+        assert event is recorded_events[0]
+        events.append("comm_wait")
+
+    producer.wait_event = wait_done
+    monkeypatch.setattr(prefetch.torch.npu, "Event", CompletionEvent)
+    if prefetch_fails:
+        issue_prefetch = prefetch.torch_npu.npu_prefetch
+
+        def fail_prefetch(*args):
+            issue_prefetch(*args)
+            raise RuntimeError("prefetch failed")
+
+        monkeypatch.setattr(prefetch.torch_npu, "npu_prefetch", fail_prefetch)
+
+    def wait_collective(source):
+        assert source is (ready if share_event else producer)
+        events.append("comm_fork")
+
+    def wait_prefetch(source):
+        assert source is ready
+        events.append("prefetch_wait_event")
+
+    prefetch.prefetch_stream().wait_event = wait_prefetch
+    collective = SimpleNamespace(wait_event=wait_collective, wait_stream=wait_collective, npu_stream=1)
+    x = torch.randn(1, 8)
+    result = torch.empty_like(x) if outplace else x
+
+    def reduce(send, recv, count, *args):
+        assert send.value == x.data_ptr()
+        assert recv.value == result.data_ptr()
+        assert (recv.value != send.value) == outplace
+        assert count == x.numel()
+        result.copy_(x + 2)
+        events.append("comm_notify")
+
+    monkeypatch.setattr(prefetch.torch.npu, "device", lambda _: nullcontext())
+    monkeypatch.setattr(prefetch.torch.npu, "current_stream", lambda *args: producer)
+    monkeypatch.setattr(prefetch.torch.Tensor, "record_stream", lambda *args: None)
+    communicator = NPUCommunicator.__new__(NPUCommunicator)
+    communicator._allreduce_outplace = outplace
+    communicator._direct_all_reduce = HcclOutOfPlaceAllReduce(
+        SimpleNamespace(hcclAllReduce=reduce), 1, collective, x.device, share_prefetch_event=share_event
+    )
+    monkeypatch.setattr(communicator._direct_all_reduce, "accepts", lambda _: True)
+    monkeypatch.setattr(prefetch.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(prefetch, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_communicator=communicator))
+    monkeypatch.setattr(prefetch.torch, "empty_like", lambda _: result)
+    x_before = x.clone()
+    if prefetch_fails:
+        with pytest.raises(RuntimeError, match="prefetch failed"):
+            prefetch.all_reduce_with_weight_prefetch(x, torch.empty(16, 8), 1.0, False)
+    else:
+        actual = prefetch.all_reduce_with_weight_prefetch(x, torch.empty(16, 8), 1.0, False)
+        assert actual is result
+        torch.testing.assert_close(actual, x_before + 2, rtol=0, atol=0)
+    torch.testing.assert_close(x, x_before if outplace else x_before + 2, rtol=0, atol=0)
+    if share_event:
+        assert events == [
+            "record",
+            "comm_fork",
+            "comm_notify",
+            "comm_record",
+            "prefetch_wait_event",
+            "prefetch",
+            "comm_wait",
+        ]
+    else:
+        assert events == ["comm_fork", "comm_notify", "comm_record", "fork", "prefetch", "comm_wait"]
+    assert len(requests) == 1
+
+
 @pytest.mark.parametrize("ratio", [0.0, 1.0])
-def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
+def test_attention_prefetch_does_not_wait_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
     events, requests = prefetch_runtime
     weight = torch.empty(16, 8)
     monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda prefix: (weight, ratio, None))
@@ -93,7 +227,7 @@ def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypat
         reduced, x, torch.ones(8), weight, 1e-6, ratio, "model.layers.0.self_attn.o_proj"
     )
     if ratio:
-        assert events == ["fork", "prefetch", "reduce", "norm", "join"]
+        assert events == ["reduce", "fork", "prefetch", "norm"]
         assert len(requests) == 1
     else:
         assert events == ["reduce", "norm"]
@@ -101,7 +235,7 @@ def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypat
 
 
 @pytest.mark.parametrize("ratio", [0.0, 1.0])
-def test_next_qkv_prefetch_joins_after_input_norm(prefetch_runtime, monkeypatch, ratio):
+def test_next_qkv_prefetch_does_not_wait_after_input_norm(prefetch_runtime, monkeypatch, ratio):
     events, requests = prefetch_runtime
     weight = torch.empty(16, 8)
     monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
@@ -115,12 +249,30 @@ def test_next_qkv_prefetch_joins_after_input_norm(prefetch_runtime, monkeypatch,
     reduced = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, ratio, True, True)
     prefetch.prefetch_gemma_rms_norm(reduced, x, torch.ones(8), weight, 1e-6, ratio, "", True, True)
     if ratio:
-        assert events == ["fork", "reduce", "prefetch", "norm", "join"]
+        assert events == ["reduce", "fork", "prefetch", "norm"]
         assert len(requests) == 1
         assert requests[0][1] is None
     else:
         assert events == ["reduce", "norm"]
         assert not requests
+
+
+def test_generic_prefetch_keeps_issue_fence_without_completion_wait(monkeypatch):
+    from vllm_ascend.ops import register_custom_ops
+
+    events = []
+    compute = SimpleNamespace(wait_stream=lambda stream: events.append("join"))
+    stream = SimpleNamespace(wait_stream=lambda current: events.append("fork"))
+    monkeypatch.setattr(register_custom_ops.torch_npu.npu, "current_stream", lambda: compute)
+    monkeypatch.setattr(register_custom_ops, "prefetch_stream", lambda: stream)
+    monkeypatch.setattr(register_custom_ops, "npu_stream_switch", lambda unused: nullcontext())
+    monkeypatch.setattr(register_custom_ops.torch_npu, "npu_prefetch", lambda *args: events.append("prefetch"))
+
+    weight = torch.empty(16, 8)
+    start_flag = torch.empty(1, 8)
+    assert register_custom_ops._prefetch_preprocess_impl(weight, start_flag, 64) is start_flag
+    assert register_custom_ops._prefetch_postprocess_impl(start_flag) is start_flag
+    assert events == ["fork", "prefetch"]
 
 
 @pytest.mark.parametrize("ratio", [0.0, 0.5, 1.0])
@@ -323,7 +475,7 @@ def test_gate_prefetch_tracks_runtime_weight(
     if row_issue:
         target = prefetch._all_reduce_prefetch_target(projection.prefix)
         torch.ops.vllm.all_reduce_with_weight_prefetch(x, *target)
-        assert events == ["fork", "prefetch", "reduce"]
+        assert events == ["reduce", "fork", "prefetch"]
     monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
     monkeypatch.setattr(prefetch.torch_npu, "npu_add_rms_norm", lambda *args: (x, None, x), raising=False)
     prefetch.prefetch_gemma_rms_norm(
@@ -336,13 +488,13 @@ def test_gate_prefetch_tracks_runtime_weight(
         projection.prefix,
         packed_gate=prefetch.packed_swiglu_gate_weight(mlp),
     )
-    assert events.count("join") == 1 and events[-1] == "join"
+    assert events == (["reduce", "fork", "prefetch"] if row_issue else ["fork", "prefetch"])
     assert len(requests) == 1
     assert requests[0][0] is (packed if use_packed else mlp.gate_up_proj.weight)
 
 
 @pytest.mark.parametrize("ratio", [0.0, 1.0])
-def test_mega_gdn_fused_norm_joins_before_o(prefetch_runtime, monkeypatch, ratio):
+def test_mega_gdn_fused_norm_has_no_prefetch_completion_wait(prefetch_runtime, monkeypatch, ratio):
     from vllm_ascend.ops import mega_gdn_decode
 
     events, _ = prefetch_runtime
@@ -362,8 +514,5 @@ def test_mega_gdn_fused_norm_joins_before_o(prefetch_runtime, monkeypatch, ratio
         mega_gdn_decode, "get_weight_prefetch_method",
         lambda: SimpleNamespace(get_attn_prefetch_ratio=lambda attention, projection: ratio),
     )
-    import vllm_ascend.utils as utils
-    monkeypatch.setattr(utils, "prefetch_stream", prefetch.prefetch_stream)
-
     mega_gdn_decode.ascend_gdn_core_with_norm(qkv, qkv, qkv, qkv, output, "layer")
-    assert events == (["mega_gdn", "join"] if ratio else ["mega_gdn"])
+    assert events == ["mega_gdn"]

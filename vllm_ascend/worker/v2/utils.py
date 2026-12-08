@@ -17,7 +17,7 @@ from vllm_ascend.compilation.acl_graph import (
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
+from vllm_ascend.utils import join_prefetch_stream_after_forward, super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
@@ -196,17 +196,30 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     # MRV2-specific cleanup hook: intentionally reuse the graph context
     # manager's exit to weak-ref graph workspaces after each capture,
     # without adding another upstream monkey patch.
-    enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
+    config = get_ascend_config().ascend_compilation_config
+    enable_super_kernel = config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
+    tail_reset = None
+    if getattr(config, "batch_super_kernel_tail_reset", False):
+        if not enable_super_kernel or graph is None:
+            raise RuntimeError("Batched SuperKernel tail reset requires a captured SuperKernel graph")
+        from vllm_ascend.compilation.super_kernel_tail_reset import SuperKernelTailReset
+
+        tail_reset = SuperKernelTailReset()
     try:
         with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield
+            join_prefetch_stream_after_forward()
+            if tail_reset is not None:
+                tail_reset.capture_handle()
         if enable_super_kernel and graph is not None:
             graph.super_kernel_optimize(
                 optimize_options={
                     "aggressive_opt_strategies": {"task_breaker_bypass": 1},
                 },
             )
+            if tail_reset is not None:
+                tail_reset.install(graph)
             logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
     finally:
         weak_ref_workspaces(get_graph_params())

@@ -44,6 +44,7 @@ from vllm_ascend.ops.gdn import (
 )
 from vllm_ascend.ops.gemma_norm_weight import gemma_norm_weight
 from vllm_ascend.ops.mlp_weight_prefetch import dense_mlp_with_prefetch, input_norm_qkv_prefetch_target
+from vllm_ascend.ops.qwen_notify_ranges import layer_ranges, mark
 from vllm_ascend.ops.shared_quant_proj import project_with_shared_quant
 from vllm_ascend.ops.swiglu_mlp import maybe_fused_dense_mlp
 from vllm_ascend.ops.triton.linearnorm import split_qkv_cache  # noqa: F401 - register cache fusion ops
@@ -169,7 +170,11 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
 
             q, k = self.rotary_emb(positions, q, k)
 
+        cache_range = getattr(self, "_sk_cache_range", None)
+        mark(cache_range, begin=True)
         attn_output = self.attn(q, k, v)
+        mark(cache_range, begin=False)
+        mark(getattr(self, "_sk_outgoing", None), begin=True)
 
         if self.attn_output_gate:
             fuse_gate = get_ascend_config().ascend_fusion_config.fusion_ops_sigmoid_mul
@@ -228,6 +233,7 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         use_sp = getattr(self, "use_attn_reduce_scatter_for_moe", False)
         full_num_tokens = positions.shape[-1]
 
+        mark(getattr(self, "_sk_initial", None), begin=True)
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -325,6 +331,20 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
+    if get_ascend_config().ascend_compilation_config.qwen27b_notify_ranges:
+        index = int(prefix.rsplit(".", 1)[-1])
+        incoming, outgoing, cache = layer_ranges(index)
+        if index == 0:
+            self._sk_initial = incoming
+        if layer_type == "linear_attention":
+            self.linear_attn._sk_incoming = incoming
+            self.linear_attn._sk_outgoing = outgoing
+        else:
+            self.self_attn._sk_outgoing = outgoing
+            if index == 3:
+                self.self_attn.attn.impl._sk_scatter_range = cache
+            else:
+                self.self_attn._sk_cache_range = cache
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag
