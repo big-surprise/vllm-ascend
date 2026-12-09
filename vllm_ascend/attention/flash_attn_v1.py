@@ -67,7 +67,6 @@ FLASH_ATTN_MASK_MODE_CAUSAL = 3
 FLASH_ATTN_LAYOUT_TND = "TND"
 FLASH_ATTN_LAYOUT_PA_BBND = "PA_BBND"
 FLASH_ATTN_LAYOUT_PA_BNBD = "PA_BNBD"
-FLASH_ATTN_LAYOUT_PA_BNBD = "PA_BNBD"
 
 # The operator doc restricts D to 64/72/128/256 for the shared-KV
 # non-quantized interface (QK and V head dims must match here).
@@ -183,6 +182,7 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
         num_reqs = metadata.num_reqs
         num_tokens = metadata.flash_attn_num_tokens
         max_seqlen_q = metadata.flash_attn_max_seqlen_q
+        layout_kv = impl._layout_kv
         mask_mode = FLASH_ATTN_MASK_MODE_NO_MASK if max_seqlen_q == 1 else FLASH_ATTN_MASK_MODE_CAUSAL
         shared_key = (
             id(metadata.query_start_loc_gpu),
@@ -194,6 +194,7 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
             head_size,
             max_seqlen_q,
             mask_mode,
+            layout_kv,
         )
         shared = common_attn_metadata.flash_attn_shared_plans
         buffers = shared.get(shared_key)
@@ -208,6 +209,7 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
                 head_size,
                 max_seqlen_q,
                 mask_mode,
+                layout_kv,
             )
             buffers = self._async_buffers.get(buffer_key)
             metadata_op = impl._flash_attn_metadata_op
@@ -232,7 +234,7 @@ class AscendFlashAttnMetadataBuilder(AscendAttentionMetadataBuilder):
                     win_left=-1,
                     win_right=-1,
                     layout_q=FLASH_ATTN_LAYOUT_TND,
-                    layout_kv=FLASH_ATTN_LAYOUT_PA_BBND,
+                    layout_kv=layout_kv,
                     layout_out=FLASH_ATTN_LAYOUT_TND,
                 )
 
@@ -310,16 +312,9 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
                 f"got {self.head_size}."
             )
         fusion_cfg = get_ascend_config().ascend_fusion_config
-        if self.use_bnsd_kv_cache:
-            if not fusion_cfg.enable_flash_attn_pa_bnbd:
-                raise ValueError(
-                    "AscendFlashAttnImpl requires the default PA_BBND paged KV cache layout. "
-                    "Please unset VLLM_KV_CACHE_LAYOUT (LBHNC/HND), enable "
-                    "ascend_fusion_config.enable_flash_attn_pa_bnbd, or use the default FIA backend."
-                )
-            self._layout_kv = FLASH_ATTN_LAYOUT_PA_BNBD
-        else:
-            self._layout_kv = FLASH_ATTN_LAYOUT_PA_BBND
+        self._enable_flash_attn_pa_bnbd = bool(fusion_cfg.enable_flash_attn_pa_bnbd)
+        self._cached_layout_kv: str | None = None
+        _ = self._layout_kv
         ops = get_flash_attn_ops()
         if ops is None:
             raise ValueError(
@@ -337,10 +332,34 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # not apply. ``enable_flash_attn_out_decode_only`` further restricts
         # the direct path to decode steps (max_seqlen_q == 1).
         self._flash_attn_out_decode_only = fusion_cfg.enable_flash_attn_out_decode_only
+        # Direct output is the default for PA_BBND and is not gated by a
+        # switch; the parent branch removed enable_flash_attn_out.
         if self._layout_kv == FLASH_ATTN_LAYOUT_PA_BBND:
             self._flash_attn_out_op = get_flash_attn_out_op()
         else:
             self._flash_attn_out_op = None
+
+    @property
+    def _layout_kv(self) -> str:
+        if self._cached_layout_kv is not None:
+            return self._cached_layout_kv
+        if self.use_bnsd_kv_cache:
+            if not self._enable_flash_attn_pa_bnbd:
+                raise ValueError(
+                    "AscendFlashAttnImpl requires the default PA_BBND paged KV cache layout. "
+                    "Please unset VLLM_KV_CACHE_LAYOUT (LBHNC/HND), enable "
+                    "ascend_fusion_config.enable_flash_attn_pa_bnbd, or use the default FIA backend."
+                )
+            layout_kv = FLASH_ATTN_LAYOUT_PA_BNBD
+        else:
+            layout_kv = FLASH_ATTN_LAYOUT_PA_BBND
+        if self._kv_cache_layout_final:
+            self._cached_layout_kv = layout_kv
+        return layout_kv
+
+    @_layout_kv.setter
+    def _layout_kv(self, value: str) -> None:
+        self._cached_layout_kv = value
 
     def _flash_attn_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         # The model runner can build separate AscendMetadata objects for
@@ -543,6 +562,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         direct_output = output[:num_tokens]
         use_direct_output = (
             self._flash_attn_out_op is not None
+            and self._layout_kv == FLASH_ATTN_LAYOUT_PA_BBND
             and (not self._flash_attn_out_decode_only or max_seqlen_q == 1)
             and direct_output.is_contiguous()
             and direct_output.dtype == query.dtype

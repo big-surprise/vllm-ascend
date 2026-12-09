@@ -1,5 +1,4 @@
 import os
-import os
 import threading
 
 
@@ -24,20 +23,27 @@ class GlobalTE:
                             "to run vLLM with MooncakeConnector."
                         ) from e
                     self.transfer_engine = TransferEngine()
-                    protocol = os.getenv("MOONCAKE_PROTOCOL", "").strip()
-                    dev_filter = os.getenv("MOONCAKE_DEVICE_NAME")
-                    if not protocol:
-                        try:
-                            from vllm_ascend.ascend_config import get_ascend_config
-                            cfg = get_ascend_config()
-                            protocol = (cfg.mooncake_protocol or "").strip()
-                            if dev_filter is None and cfg.mooncake_device_name:
-                                dev_filter = cfg.mooncake_device_name
-                        except Exception:
-                            pass
-                    if not protocol:
-                        protocol = "rdma"
-                    if dev_filter is None:
+                    cfg = None
+                    try:
+                        from vllm_ascend.ascend_config import get_ascend_config
+
+                        cfg = get_ascend_config()
+                    except Exception:
+                        cfg = None
+
+                    env_proto = os.getenv("MOONCAKE_PROTOCOL")
+                    cfg_proto = (getattr(cfg, "mooncake_protocol", "") or "").strip() if cfg is not None else ""
+                    protocol = (env_proto.strip() if env_proto and env_proto.strip() else "") or cfg_proto or "rdma"
+
+                    env_dev = os.getenv("MOONCAKE_DEVICE_NAME")
+                    cfg_dev = getattr(cfg, "mooncake_device_name", "") if cfg is not None else ""
+                    if env_dev is not None:
+                        dev_filter = env_dev
+                    elif cfg_dev:
+                        dev_filter = cfg_dev
+                    elif device_name is not None:
+                        dev_filter = device_name
+                    else:
                         dev_filter = "" if protocol in ("ascend", "tcp") else "mlx5_bond_0"
                     if protocol == "ascend":
                         import torch
