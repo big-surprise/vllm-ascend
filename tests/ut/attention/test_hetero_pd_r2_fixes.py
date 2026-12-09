@@ -320,3 +320,158 @@ def test_p2_4_worker_acl_context_verification_and_custom_backend_registration():
     mock_set_dev.assert_called_once_with("npu:0")
     fake_acl_rt.set_context.assert_called_once_with(123456)
     fake_acl_rt.get_context.assert_called_once()
+
+
+def test_r2_v3_default_rdma_pp_gt_1_preserves_mlx5_bond_0_filter(monkeypatch):
+    """Default RDMA (no env/config override) with PP>1 passes str(current_device())
+    as device_name from V1 mooncake_connector and V2 base_worker; GlobalTE must
+    preserve parent NIC filter default ("rdma", "mlx5_bond_0") instead of ("rdma", "0").
+    """
+    from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
+    from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
+
+    monkeypatch.delenv("MOONCAKE_PROTOCOL", raising=False)
+    monkeypatch.delenv("MOONCAKE_DEVICE_NAME", raising=False)
+    clear_ascend_config()
+    vllm_cfg = _make_mock_vllm_config(additional_config={})
+    init_ascend_config(vllm_cfg)
+    try:
+        for pp_device_arg in (None, "0", "3"):
+            te_holder = GlobalTE()
+            fake_te = MagicMock()
+            fake_te.initialize.return_value = 0
+            fake_mod = types.SimpleNamespace(TransferEngine=lambda: fake_te)
+            with patch.dict(
+                "sys.modules",
+                {"mooncake": types.SimpleNamespace(engine=fake_mod), "mooncake.engine": fake_mod},
+            ):
+                te_holder.get_transfer_engine("127.0.0.1", device_name=pp_device_arg)
+            fake_te.initialize.assert_called_once_with(
+                "127.0.0.1", "P2PHANDSHAKE", "rdma", "mlx5_bond_0"
+            )
+    finally:
+        clear_ascend_config()
+
+
+def test_r2_v3_shared_protocol_resolution_strips_whitespace(monkeypatch):
+    """Configured protocol values like  ascend  must strip/normalize identically
+    in port derivation (base_worker) and TransferEngine initialization.
+    """
+    import os
+    from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
+    from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+        GlobalTE,
+        resolve_mooncake_protocol,
+    )
+
+    monkeypatch.delenv("MOONCAKE_PROTOCOL", raising=False)
+    monkeypatch.delenv("MOONCAKE_DEVICE_NAME", raising=False)
+    monkeypatch.delenv("ASCEND_BASE_PORT", raising=False)
+    clear_ascend_config()
+    vllm_cfg = _make_mock_vllm_config(additional_config={"mooncake_protocol": " ascend "})
+    ascend_cfg = init_ascend_config(vllm_cfg)
+    try:
+        assert resolve_mooncake_protocol(ascend_cfg) == "ascend"
+        # Simulate base_worker.__init__ port derivation logic using shared resolver
+        mc_proto = resolve_mooncake_protocol(ascend_cfg)
+        if mc_proto == "ascend" and "ASCEND_BASE_PORT" not in os.environ:
+            monkeypatch.setenv("ASCEND_BASE_PORT", str(base_worker._derive_ascend_base_port(21350)))
+        assert os.environ.get("ASCEND_BASE_PORT") == str(base_worker._derive_ascend_base_port(21350))
+
+        te_holder = GlobalTE()
+        fake_te = MagicMock()
+        fake_te.initialize.return_value = 0
+        fake_mod = types.SimpleNamespace(TransferEngine=lambda: fake_te)
+        with (
+            patch("torch.npu.current_device", return_value=0),
+            patch("torch.npu.set_device"),
+            patch("torch.empty", return_value=torch.zeros(1)),
+            patch.dict(
+                "sys.modules",
+                {"mooncake": types.SimpleNamespace(engine=fake_mod), "mooncake.engine": fake_mod},
+            ),
+        ):
+            te_holder.get_transfer_engine("127.0.0.1", device_name=None)
+        fake_te.initialize.assert_called_once_with("127.0.0.1", "P2PHANDSHAKE", "ascend", "")
+    finally:
+        clear_ascend_config()
+
+
+def test_r2_v3_mooncake_base_worker_init_pp_gt_1_and_whitespace_protocol(monkeypatch):
+    """Directly exercise MooncakeBaseConnectorWorker.__init__ under PP>1:
+    1) Default RDMA (no env/config override, PP=2) passes (rdma, mlx5_bond_0);
+    2) mooncake_protocol= ascend  derives ASCEND_BASE_PORT and passes (ascend, 0).
+    """
+    import os
+    from vllm.config import KVTransferConfig
+    from vllm_ascend.ascend_config import clear_ascend_config
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
+    from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
+
+    class _DummyWorker(base_worker.MooncakeBaseConnectorWorker):
+        def register_kv_caches(self, kv_caches):
+            pass
+        def get_transfer_results(self):
+            raise NotImplementedError
+        def get_block_ids_with_load_errors(self):
+            return set()
+        def start_load_kv(self, metadata):
+            pass
+
+    def _run_worker_init(additional_config):
+        clear_ascend_config()
+        vllm_cfg = _make_mock_vllm_config(
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeConnectorV2",
+                kv_role="kv_producer",
+                kv_port=21350,
+            ),
+            additional_config=additional_config,
+        )
+        vllm_cfg.parallel_config.pipeline_parallel_size = 2
+        vllm_cfg.parallel_config.data_parallel_rank_local = 0
+        vllm_cfg.parallel_config.data_parallel_size_local = 1
+        vllm_cfg.parallel_config.data_parallel_rank = 0
+        kv_cache_cfg = types.SimpleNamespace(num_blocks=16, kv_cache_groups=[])
+        te_holder = GlobalTE()
+        fake_te = MagicMock()
+        fake_te.initialize.return_value = 0
+        fake_te.get_rpc_port.return_value = 45000
+        fake_mod = types.SimpleNamespace(TransferEngine=lambda: fake_te)
+        with (
+            patch.object(base_worker, "global_te", te_holder),
+            patch.object(base_worker, "get_tensor_model_parallel_rank", return_value=0),
+            patch.object(base_worker, "get_tp_group", return_value=types.SimpleNamespace(world_size=1)),
+            patch.object(base_worker, "get_pp_group", return_value=types.SimpleNamespace(rank_in_group=0)),
+            patch.object(base_worker, "get_pcp_group", return_value=types.SimpleNamespace(rank_in_group=0, world_size=1)),
+            patch.object(base_worker, "get_decode_context_model_parallel_world_size", return_value=1),
+            patch.object(base_worker, "get_ip", return_value="127.0.0.1"),
+            patch("torch.npu.current_device", return_value=0),
+            patch("torch.npu.set_device"),
+            patch("torch.empty", return_value=torch.zeros(1)),
+            patch.dict(
+                "sys.modules",
+                {"mooncake": types.SimpleNamespace(engine=fake_mod), "mooncake.engine": fake_mod},
+            ),
+        ):
+            _DummyWorker(vllm_cfg, "eng-0", kv_cache_cfg)
+        return fake_te
+
+    try:
+        monkeypatch.delenv("MOONCAKE_PROTOCOL", raising=False)
+        monkeypatch.delenv("MOONCAKE_DEVICE_NAME", raising=False)
+        monkeypatch.delenv("ASCEND_BASE_PORT", raising=False)
+        fake_te_rdma = _run_worker_init({})
+        fake_te_rdma.initialize.assert_called_once_with(
+            "127.0.0.1", "P2PHANDSHAKE", "rdma", "mlx5_bond_0"
+        )
+        assert "ASCEND_BASE_PORT" not in os.environ
+
+        fake_te_ascend = _run_worker_init({"mooncake_protocol": " ascend "})
+        assert os.environ.get("ASCEND_BASE_PORT") == str(base_worker._derive_ascend_base_port(21350))
+        fake_te_ascend.initialize.assert_called_once_with(
+            "127.0.0.1", "P2PHANDSHAKE", "ascend", "0"
+        )
+    finally:
+        clear_ascend_config()

@@ -45,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
+    resolve_mooncake_protocol,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
@@ -159,7 +160,7 @@ class MooncakeBaseConnectorWorker:
         device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
         self.handshake_port = self.side_channel_port + device_index
 
-        mc_proto = os.getenv("MOONCAKE_PROTOCOL", "").strip() or getattr(self.ascend_config, "mooncake_protocol", "")
+        mc_proto = resolve_mooncake_protocol(self.ascend_config)
         if mc_proto == "ascend" and "ASCEND_BASE_PORT" not in os.environ:
             os.environ["ASCEND_BASE_PORT"] = str(_derive_ascend_base_port(self.handshake_port))
         device_name = str(torch.npu.current_device()) if self.pp_size > 1 else None

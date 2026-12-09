@@ -313,7 +313,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
             )
         fusion_cfg = get_ascend_config().ascend_fusion_config
         self._enable_flash_attn_pa_bnbd = bool(fusion_cfg.enable_flash_attn_pa_bnbd)
-        self._cached_layout_kv: str | None = None
+        self._layout_kv_override: str | None = None
         _ = self._layout_kv
         ops = get_flash_attn_ops()
         if ops is None:
@@ -341,8 +341,9 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
 
     @property
     def _layout_kv(self) -> str:
-        if self._cached_layout_kv is not None:
-            return self._cached_layout_kv
+        override = getattr(self, "_layout_kv_override", None)
+        if override is not None:
+            return override
         if self.use_bnsd_kv_cache:
             if not self._enable_flash_attn_pa_bnbd:
                 raise ValueError(
@@ -350,16 +351,12 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
                     "Please unset VLLM_KV_CACHE_LAYOUT (LBHNC/HND), enable "
                     "ascend_fusion_config.enable_flash_attn_pa_bnbd, or use the default FIA backend."
                 )
-            layout_kv = FLASH_ATTN_LAYOUT_PA_BNBD
-        else:
-            layout_kv = FLASH_ATTN_LAYOUT_PA_BBND
-        if self._kv_cache_layout_final:
-            self._cached_layout_kv = layout_kv
-        return layout_kv
+            return FLASH_ATTN_LAYOUT_PA_BNBD
+        return FLASH_ATTN_LAYOUT_PA_BBND
 
     @_layout_kv.setter
     def _layout_kv(self, value: str) -> None:
-        self._cached_layout_kv = value
+        self._layout_kv_override = value
 
     def _flash_attn_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         # The model runner can build separate AscendMetadata objects for

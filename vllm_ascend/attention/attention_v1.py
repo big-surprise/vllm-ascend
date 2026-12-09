@@ -600,10 +600,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-        self._cached_kv_cache_layout: str | None = None
-        self._cached_use_bnsd_kv_cache: bool = False
-        self._kv_cache_layout_final: bool = False
-        _ = self.use_bnsd_kv_cache
+        self._init_kv_cache_layout, _ = _resolve_kv_cache_layout_name(self.vllm_config)
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -641,19 +638,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     @property
     def kv_cache_layout(self) -> str | None:
-        if self._kv_cache_layout_final:
-            return self._cached_kv_cache_layout
-        layout_name, is_final = _resolve_kv_cache_layout_name(self.vllm_config)
-        if is_final:
-            self._cached_kv_cache_layout = layout_name
-            self._cached_use_bnsd_kv_cache = _is_bnsd_kv_cache_layout_name(layout_name)
-            self._kv_cache_layout_final = True
-        return layout_name
+        layout_name, _ = _resolve_kv_cache_layout_name(getattr(self, "vllm_config", None))
+        if layout_name is not None:
+            return layout_name
+        return getattr(self, "_init_kv_cache_layout", None)
 
     @property
     def use_bnsd_kv_cache(self) -> bool:
-        if self._kv_cache_layout_final:
-            return self._cached_use_bnsd_kv_cache
         return _is_bnsd_kv_cache_layout_name(self.kv_cache_layout)
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
