@@ -64,27 +64,43 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm = None
         self.all2all_manager = _NpuAll2AllManager()
 
-        self._allreduce_outplace, share_prefetch_event = _direct_allreduce_options()
+        # Opt-in direct all-reduce on the process group's borrowed
+        # communicator/collective stream. See hccl_outplace_ar.py.
+        #
+        # ``allreduce_outplace`` switches the out-of-place routing on, but
+        # ``allreduce_outplace_max_mb`` decides per call which payloads take
+        # it: decode keeps the -5.5% dispatch win while bulk prefill stays on
+        # the in-place path (where the fast path costs +224%).
+        # ``share_allreduce_prefetch_event`` additionally lets the collective
+        # and prefetch streams share the producer event.
+        self._allreduce_outplace, max_bytes = _outplace_ar_settings()
+        share_prefetch_event = _share_allreduce_prefetch_event_requested()
         self._direct_all_reduce = None
         if self.world_size > 1 and (self._allreduce_outplace or share_prefetch_event):
-            from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import (
-                HcclOutOfPlaceAllReduce,
-            )
+            # max_bytes == 0 means "route nothing": an explicit
+            # allreduce_outplace on its own would only build a communicator
+            # that never fires. Prefetch event sharing still needs it.
+            if max_bytes != 0 or share_prefetch_event:
+                from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import (
+                    HcclOutOfPlaceAllReduce,
+                )
 
-            # HCCL communicator lookup is indexed by the group-local rank,
-            # not the global rank (they differ when the group is not world).
-            self._direct_all_reduce = HcclOutOfPlaceAllReduce.build(
-                group=self.device_group,
-                device=self.device,
-                rank_in_group=self.rank_in_group,
-                share_prefetch_event=share_prefetch_event,
-            )
+                # HCCL communicator lookup is indexed by the group-local rank,
+                # not the global rank (they differ when the group is not world).
+                self._direct_all_reduce = HcclOutOfPlaceAllReduce.build(
+                    group=self.device_group,
+                    device=self.device,
+                    rank_in_group=self.rank_in_group,
+                    max_bytes=max_bytes,
+                    share_prefetch_event=share_prefetch_event,
+                )
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        # Per-call eligibility keeps unusual dtypes/layouts on the default
-        # in-place path instead of failing the request.
+        # Per-call routing keeps tensors outside the size budget -- and
+        # unusual dtypes/layouts -- on the default in-place path instead of
+        # failing the request.
         direct = self._direct_all_reduce
-        if self._allreduce_outplace and direct is not None and direct.accepts(input_):
+        if self._allreduce_outplace and direct is not None and direct.should_use(input_):
             return direct.all_reduce(input_)
         return super().all_reduce(input_)
 
@@ -93,7 +109,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor:
         """Notify the prefetch stream after HCCL launch but before its wait."""
         direct = self._direct_all_reduce
-        if direct is not None and direct.accepts(input_):
+        if direct is not None and direct.accepts(input_) and direct.within_size_budget(input_):
             return direct.all_reduce(input_, before_wait=launch_prefetch, inplace=not self._allreduce_outplace)
 
         work = dist.all_reduce(input_, group=self.device_group, async_op=True)
@@ -110,12 +126,49 @@ class NPUCommunicator(DeviceCommunicatorBase):
         super().destroy()
 
 
-def _direct_allreduce_options() -> tuple[bool, bool]:
+def _outplace_ar_settings() -> tuple[bool, int | None]:
+    """Read ``(enabled, max_bytes)`` from ``--additional-config``.
+
+    The only configuration surface for this feature:
+
+        --additional-config '{"allreduce_outplace": true, "allreduce_outplace_max_mb": 1.0}'
+
+    ``allreduce_outplace`` turns the path on; ``allreduce_outplace_max_mb``
+    bounds the payload it accepts (0 = route nothing, negative = no ceiling).
+    Returns ``(False, 0)`` when the Ascend config is not readable yet, because
+    "unknown configuration" must never mean "enabled".
+    """
     try:
         from vllm_ascend.ascend_config import get_ascend_config
 
-        config = get_ascend_config()
-        return config.allreduce_outplace, config.share_allreduce_prefetch_event
+        cfg = get_ascend_config()
+        enabled = bool(cfg.allreduce_outplace)
+        max_mb = float(cfg.allreduce_outplace_max_mb)
+    except Exception as exc:  # noqa: BLE001
+        # The Ascend config may not be initialised yet when the communicator
+        # is constructed; stay on the default path in that case.
+        logger.warning_once("allreduce_outplace stays disabled: Ascend config unreadable (%s).", exc)
+        return False, 0
+
+    # Negative means "no ceiling" (historical global-switch behaviour, used
+    # for A/B runs); zero means "route nothing" and is handled by the caller.
+    if max_mb < 0:
+        return enabled, None
+    return enabled, int(max_mb * 1024 * 1024)
+
+
+def _share_allreduce_prefetch_event_requested() -> bool:
+    """Read ``share_allreduce_prefetch_event`` defensively (unknown = off)."""
+    try:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        return bool(get_ascend_config().share_allreduce_prefetch_event)
     except Exception as exc:  # noqa: BLE001
         logger.warning_once("Direct HCCL all-reduce stays disabled: Ascend config unreadable (%s).", exc)
-        return False, False
+        return False
+
+
+def _direct_allreduce_options() -> tuple[bool, bool]:
+    """Compatibility helper: ``(allreduce_outplace, share_prefetch_event)``."""
+    enabled, _ = _outplace_ar_settings()
+    return enabled, _share_allreduce_prefetch_event_requested()
