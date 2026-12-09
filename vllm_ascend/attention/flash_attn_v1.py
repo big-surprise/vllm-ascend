@@ -67,6 +67,7 @@ FLASH_ATTN_MASK_MODE_CAUSAL = 3
 FLASH_ATTN_LAYOUT_TND = "TND"
 FLASH_ATTN_LAYOUT_PA_BBND = "PA_BBND"
 FLASH_ATTN_LAYOUT_PA_BNBD = "PA_BNBD"
+FLASH_ATTN_LAYOUT_PA_BNBD = "PA_BNBD"
 
 # The operator doc restricts D to 64/72/128/256 for the shared-KV
 # non-quantized interface (QK and V head dims must match here).
